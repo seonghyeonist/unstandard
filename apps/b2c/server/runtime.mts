@@ -1,9 +1,12 @@
+import { randomBytes } from "node:crypto";
+import { productRate } from "./product-rate.mts";
 import type { HttpRequest } from "./request.mts";
 import { connectDatabase } from "../db/client.mts";
 import { createAppHandler } from "./http.mts";
 import { loadPaymentConfig } from "./payment-config.mts";
 import { createPaymentHandler } from "./payment-http.mts";
 import { createPayments } from "./payments.mts";
+import { runPersonalCardJobs } from "./personal-card-worker.mts";
 import { createRepository } from "./repository.mts";
 
 export function createRuntime(env: NodeJS.ProcessEnv, platformIp?: (req: HttpRequest) => string | undefined) {
@@ -13,9 +16,12 @@ export function createRuntime(env: NodeJS.ProcessEnv, platformIp?: (req: HttpReq
   if (platformIp && !settings) throw new Error("Sandbox config required for the isolated hosted runtime");
   const { pool, db } = connectDatabase(env);
   const payment = settings ? createPayments(db, settings.provider, settings.tokenKey, origin) : null;
+  const rate = productRate(db, env.B2C_PRODUCT_RATE_KEY ?? settings?.tokenKey ?? randomBytes(32));
   const handler = createAppHandler(createRepository(db), origin, {
     serveStatic: !platformIp,
+    productRate: (scope, request) => rate(scope, platformIp ? platformIp(request) : request.socket.remoteAddress),
+    runCardJob: (orderId) => runPersonalCardJobs(db, undefined, 1, undefined, orderId),
     payment: payment ? createPaymentHandler(payment, origin, platformIp) : undefined,
   });
-  return { pool, handler };
+  return { pool, handler, runCardJobs: () => runPersonalCardJobs(db) };
 }

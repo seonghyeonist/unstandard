@@ -16,7 +16,7 @@ if (publicBind && (process.env.B2C_PAYMENT_MODE !== "sandbox" ||
   throw new Error("Sandbox HTTPS origin and access key are required for a public bind");
 }
 
-const { pool, handler } = createRuntime(process.env);
+const { pool, handler, runCardJobs } = createRuntime(process.env);
 const server = createServer((req, res) => {
   if (req.method === "GET" && req.url === "/healthz") {
     if (revision && /^[a-f0-9]{40}$/.test(revision)) res.setHeader("X-B2C-Revision", revision);
@@ -32,9 +32,16 @@ const server = createServer((req, res) => {
   }
   void handler(req, res);
 });
+let cardWork: Promise<void> | undefined;
+const cardTimer = setInterval(() => {
+  cardWork ??= runCardJobs().catch(() => console.error("b2c_card_worker_failed"))
+    .finally(() => { cardWork = undefined; });
+}, 6 * 60_000);
+cardTimer.unref();
 server.listen(port, host, () => console.info("b2c_server_listening"));
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.once(signal, () => {
+    clearInterval(cardTimer);
     const deadline = setTimeout(() => {
       server.closeAllConnections();
       process.exitCode = 1;
@@ -42,7 +49,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
     deadline.unref();
     server.close(() => {
       clearTimeout(deadline);
-      void pool.end().catch(() => { process.exitCode = 1; });
+      void Promise.resolve(cardWork).then(() => pool.end()).catch(() => { process.exitCode = 1; });
     });
   });
 }

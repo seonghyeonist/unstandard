@@ -1,13 +1,24 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { createServer } from "node:http";
+import { chromium, expect } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import { eq, sql } from "drizzle-orm";
 import { connectDatabase, databaseTarget, type Database } from "../db/client.mts";
-import { jobs, members, orders, paymentEvents, recoveryTokens, rooms, sessions } from "../db/schema.mts";
-import { createAppServer } from "../server/http.mts";
+import { aiReports, aiReservations, cards, jobs, members, orders, paymentEvents, recoveryTokens, rooms, sessions } from "../db/schema.mts";
+import { createAppHandler, createAppServer } from "../server/http.mts";
 import { createPaymentHandler } from "../server/payment-http.mts";
 import { signFixture, sku, SyntheticPaymentProvider, type Adjustment, type PaymentEvent } from "../server/payment-provider.mts";
+import { createAiLeaseStore } from "../server/ai-lease-store.mts";
+import { aiModels, aiPrompt, aiSchema } from "../server/ai-contract.mts";
+import { syntheticAiProvider } from "../server/ai-provider.mts";
+import { processAiLease } from "../server/ai-worker.mts";
+import { productRate } from "../server/product-rate.mts";
+import { createRuntime } from "../server/runtime.mts";
+import { purgeExpiredRelationships } from "../server/relationship-retention.mts";
+import { runPersonalCardJobs } from "../server/personal-card-worker.mts";
+import { generatePersonalCard } from "../server/personal-card.mts";
 import { runPaymentJobs } from "../server/payment-worker.mts";
 import { createPayments, type MailSink } from "../server/payments.mts";
 import { createRepository } from "../server/repository.mts";
@@ -21,6 +32,7 @@ const platform = "/webhooks/polar";
 const card = "/me/card";
 const path = "/api/b2c";
 
+let fixtureNetwork = 1;
 function fixture() {
   let now = new Date("2026-11-20T00:00:00Z");
   const clock = () => now;
@@ -61,13 +73,14 @@ async function app(f: ReturnType<typeof fixture>, payment = f.payment, fixedIp =
   if (!address || typeof address === "string") throw new Error("Test server unavailable");
   const { port } = address;
   let ip = 1;
+  const subnet = fixtureNetwork++;
   async function call(route: string, value?: unknown, options: { cookie?: string; origin?: string; signature?: string;
     key?: string; raw?: string; ip?: string } = {}) {
     const reply = await fetch(`http://127.0.0.1:${port}${path}${route}`, {
       method: value === undefined && options.raw === undefined ? "GET" : "POST",
       headers: {
         "Content-Type": "application/json", Origin: options.origin ?? origin,
-        "X-Test-IP": options.ip ?? `127.0.0.${ip++}`,
+        "X-Test-IP": options.ip ?? `127.0.${subnet}.${ip++}`,
         ...(options.cookie ? { Cookie: options.cookie } : {}),
         ...(options.key ? { "Idempotency-Key": options.key } : {}),
         ...(options.signature ? { "Webhook-Signature": options.signature, "Webhook-Id": "test", "Webhook-Timestamp": "123" } : {}),
@@ -303,4 +316,298 @@ test("rate limit storage failure fails closed before any order attempt", async (
   const api = await app(f, createPayments(failingDb, f.provider, "fixture", "http://localhost", f.clock), true);
   assert.equal((await api.call("/purchase-proof", {})).status, 503);
   assert.equal(f.provider.transactions.size, 0);
+});
+
+const cardInput = {
+  event: "통화 중 대화를 멈췄다", request: "내일 오전 중 시간을 정하기", concession: "오늘 통화 생략",
+  locale: "ko", tone: "warm", timeZone: "Asia/Seoul", waitHours: 12, stopContact: false,
+};
+
+async function cardPurchase() {
+  const f = fixture();
+  const api = await app(f);
+  const purchase = await api.order();
+  assert.equal((await api.call(card + "/input", cardInput, {cookie: purchase.proof})).status, 401);
+  assert.equal((await api.postEvent(await api.completed(purchase.orderId, purchase.transactionId))).status, 200);
+  const {cookie} = await api.call("/orders/claim", {orderId: purchase.orderId}, {cookie: purchase.proof});
+  assert.ok(cookie);
+  return {f, api, cookie, ...purchase};
+}
+
+test("solo card input requires verified buyer, never issues access, and concurrent jobs write one card", async () => {
+  const {f, api, cookie, orderId, transactionId} = await cardPurchase();
+  assert.deepEqual((await api.call(card, undefined, {cookie})).body, {state: "input_required"});
+  assert.equal((await api.call("/test/paid", {}, {cookie})).status, 404);
+  assert.equal((await api.call(card + "/input", cardInput, {cookie, origin: "https://other.example"})).status, 403);
+  assert.equal((await api.call(card + "/input", {...cardInput, waitHours: 73}, {cookie})).status, 422);
+  const writes = await Promise.all(Array.from({length: 4}, () => api.call(card + "/input", cardInput, {cookie})));
+  assert.deepEqual(writes.map((r) => r.status).sort(), [202, 409, 409, 409]);
+  assert.deepEqual((await api.call(card, undefined, {cookie})).body, {state: "pending"});
+  await Promise.all([runPersonalCardJobs(db, f.clock), runPersonalCardJobs(db, f.clock)]);
+  const ownCard = await api.call(card, undefined, {cookie});
+  assert.equal(ownCard.status, 200);
+  assert.equal(ownCard.body.payload.locale, "ko");
+  const [room] = await db.select().from(rooms).where(eq(rooms.orderId, orderId));
+  assert.equal((await db.select().from(cards).where(eq(cards.roomId, room.id))).length, 1);
+  const other = await cardPurchase();
+  assert.equal((await other.api.call(card, undefined, {cookie: other.cookie})).status, 202);
+  assert.equal((await api.postEvent(adjustment(f, transactionId))).status, 200);
+  assert.equal((await api.call(card, undefined, {cookie})).status, 410);
+});
+
+test("refund during render fences persistence and clears the job's relationship input", async () => {
+  const {f, api, cookie, orderId, transactionId} = await cardPurchase();
+  assert.equal((await api.call(card + "/input", cardInput, {cookie})).status, 202);
+  let generated = 0;
+  await runPersonalCardJobs(db, f.clock, 10, async (input, stamp) => {
+    generated++;
+    assert.equal((await api.postEvent(adjustment(f, transactionId))).status, 200);
+    return generatePersonalCard(input, stamp);
+  });
+  assert.equal(generated, 1);
+  const [room] = await db.select().from(rooms).where(eq(rooms.orderId, orderId));
+  assert.equal((await db.select().from(cards).where(eq(cards.roomId, room.id))).length, 0);
+  const [job] = (await db.select().from(jobs).where(eq(jobs.orderId, orderId))).filter((j) => j.kind === "personal_card");
+  assert.equal(job.payload, null);
+  assert.equal((await api.call(card, undefined, {cookie})).status, 410);
+});
+
+test("expired leases are reclaimed and a late attempt cannot overwrite the reclaimed card", async () => {
+  const {f, api, cookie, orderId} = await cardPurchase();
+  assert.equal((await api.call(card + "/input", cardInput, {cookie})).status, 202);
+  await runPersonalCardJobs(db, f.clock, 1, async (input, stamp) => {
+    f.advance(2);
+    await runPersonalCardJobs(db, f.clock, 1);
+    return {...generatePersonalCard(input, stamp), observation: "stale attempt"};
+  });
+  assert.equal((await api.call(card, undefined, {cookie})).body.payload.observation, cardInput.event);
+  const [job] = (await db.select().from(jobs).where(eq(jobs.orderId, orderId))).filter((j) => j.kind === "personal_card");
+  assert.equal(job.attempts, 2);
+  f.advance(14 * 24 * 60 - 2);
+  assert.equal((await api.call(card, undefined, {cookie})).status, 410);
+});
+
+test("expired relationship purge is idempotent and preserves the payment order and event", async () => {
+  const {f, api, cookie, orderId} = await cardPurchase();
+  assert.equal((await api.call(card + "/input", cardInput, {cookie})).status, 202);
+  await runPersonalCardJobs(db, f.clock);
+  const [room] = await db.select().from(rooms).where(eq(rooms.orderId, orderId));
+  f.advance(14 * 24 * 60);
+  assert.equal((await api.call(card, undefined, {cookie})).status, 410);
+  assert.ok(await purgeExpiredRelationships(db, f.clock) > 0);
+  assert.equal(await purgeExpiredRelationships(db, f.clock), 0);
+  assert.equal((await api.call(card, undefined, {cookie})).status, 401);
+  assert.equal((await db.select().from(cards).where(eq(cards.roomId, room.id))).length, 0);
+  assert.equal((await db.select().from(orders).where(eq(orders.id, orderId)))[0].state, "paid");
+  assert.equal((await db.select().from(paymentEvents).where(eq(paymentEvents.orderId, orderId))).length, 1);
+  await runPaymentJobs(db, f.payment, async () => {});
+  assert.equal((await db.select().from(orders).where(eq(orders.id, orderId)))[0].paymentReview, null);
+});
+
+test("Chromium 360px takes the free diagnosis through synthetic paid card, invite, agreement and check-in",
+  {skip: !process.env.B2C_BROWSER}, async () => {
+    const {f, cookie} = await cardPurchase();
+    const server = createServer();
+    servers.add(server);
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+    const origin = `http://127.0.0.1:${address.port}`;
+    server.on("request", createAppHandler(createRepository(db, f.clock), origin));
+    const browser = await chromium.launch({executablePath: process.env.B2C_BROWSER});
+    try {
+      const context = await browser.newContext({viewport: {width: 360, height: 800}, locale: "ko-KR"});
+      const page = await context.newPage();
+      const errors: string[] = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      const writes: string[] = [];
+      page.on("request", (request) => { if (request.method() !== "GET") writes.push(request.url()); });
+      await page.goto(origin);
+      await expect(page.locator(".sample")).toBeVisible();
+      await expect(page.getByRole("link", {name: "Start my free receipt"})).toBeVisible();
+      for (const axis of ["pace", "boundary", "expression", "reality", "commitment", "confidence"]) {
+        await page.locator("#score-" + axis).selectOption("3");
+      }
+      await page.locator("[data-action=receipt]").click();
+      await expect(page.locator(".ranked li")).toHaveCount(2);
+      assert.equal(writes.length, 0);
+      const [name, value] = cookie.split("=");
+      await context.addCookies([{name, value, url: "https://127.0.0.1/", secure: true, httpOnly: true}]);
+      await page.goto(origin + "/card?lang=ko");
+      await expect(page.getByRole("heading", {name: "개인 대화 카드"})).toBeVisible();
+      for (const key of ["event", "request", "concession", "timeZone", "waitHours"] as const) {
+        await page.locator(`[name=${key}]`).fill(String(cardInput[key]));
+      }
+      await page.getByRole("button", {name: "개인 카드 만들기"}).click();
+      await expect(page.getByRole("status")).toHaveText("카드를 준비하고 있어요…");
+      await runPersonalCardJobs(db, f.clock);
+      await expect(page.getByRole("status")).toHaveText("카드가 준비됐어요.");
+      await page.locator("#card-tone").selectOption("firm");
+      await expect(page.locator("#card-message")).toContainText("내가 원하는 건");
+      await expect(page.getByRole("button", {name: "문장 복사"})).toBeVisible();
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 360);
+      assert.equal(errors.length, 0);
+      if (process.env.B2C_CARD_SCREENSHOT) {
+        await page.screenshot({path: process.env.B2C_CARD_SCREENSHOT, fullPage: true});
+      }
+      await page.getByRole("button", {name: "초대 링크 만들기"}).click();
+      const inviteLink = page.locator("#invite-link");
+      await expect(inviteLink).toBeVisible();
+      const address = new URL(await inviteLink.inputValue());
+      address.searchParams.set("lang", "en");
+      const crawler = await fetch(address.origin + address.pathname);
+      assert.equal(crawler.status, 200);
+
+      const guestContext = await browser.newContext({viewport: {width: 360, height: 800},
+        locale: "en-US", timezoneId: "America/New_York"});
+      const guest = await guestContext.newPage();
+      guest.on("pageerror", (error) => errors.push(error.message));
+      await guest.goto(address.href);
+      await expect(guest.getByRole("button", {name: "Join room"})).toBeVisible();
+      await guest.getByRole("checkbox").check();
+      await guest.getByRole("button", {name: "Join room"}).click();
+      await expect(guest.getByRole("heading", {name: "Plan your next conversation"})).toBeVisible();
+
+      await page.getByRole("link", {name: "공동 방 열기"}).click();
+      await page.getByRole("button", {name: "새 라운드 시작"}).click();
+      await page.getByRole("checkbox", {name: "문자 · 5분"}).first().check();
+      await page.getByRole("button", {name: "내 선택 저장"}).click();
+      await expect(page.getByRole("status")).toContainText("내 선택을 저장했어요");
+      await guest.getByRole("button", {name: "Refresh status"}).click();
+      await guest.getByRole("checkbox", {name: "Text · 5 min"}).first().check();
+      await guest.getByRole("button", {name: "Save my choices"}).click();
+      await guest.getByRole("button", {name: "Accept", exact: true}).click();
+      await page.getByRole("button", {name: "상태 새로고침"}).click();
+      await page.getByRole("button", {name: "수락", exact: true}).click();
+      await expect(page.getByRole("heading", {name: "공동 합의"})).toBeVisible();
+      await expect(page.getByText("상대 현지 시각: ", {exact: false})).toBeVisible();
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 360);
+      f.advance(72 * 60);
+      await page.getByRole("button", {name: "상태 새로고침"}).click();
+      await page.getByRole("button", {name: "지킴", exact: true}).click();
+      await expect(page.getByText("내 체크인을 저장했어요.")).toBeVisible();
+      await guest.getByRole("button", {name: "Refresh status"}).click();
+      await expect(guest.getByText("Partner’s check-in:", {exact: false})).toHaveCount(0);
+      await guest.getByRole("button", {name: "Adjust", exact: true}).click();
+      await expect(guest.getByText("Partner’s check-in: Kept")).toBeVisible();
+      assert.equal(errors.length, 0);
+      if (process.env.B2C_PAIR_SCREENSHOT) {
+        await guest.screenshot({path: process.env.B2C_PAIR_SCREENSHOT, fullPage: true});
+      }
+    } finally {
+      await browser.close();
+    }
+  });
+
+test("invite reissue, consent, concurrent claim and private two-person choices through check-in", async () => {
+  const {f, api, cookie: buyer, orderId} = await cardPurchase();
+  assert.equal((await api.call(card + "/input", cardInput, {cookie: buyer})).status, 202);
+  await runPersonalCardJobs(db, f.clock);
+  const first = await api.call("/me/invite", {}, {cookie: buyer});
+  assert.equal(first.status, 201);
+  const second = await api.call("/me/invite", {}, {cookie: buyer});
+  assert.equal(second.status, 201);
+  const tokenFor = (url: string) => new URLSearchParams(url.split("#")[1]).get("token");
+  const claim = {token: tokenFor(second.body.url), consent: true, locale: "en", timeZone: "America/New_York"};
+  assert.equal((await api.call("/invites/claim", {...claim, token: tokenFor(first.body.url)})).status, 404);
+  assert.equal((await api.call("/invites/claim", {...claim, consent: false})).status, 422);
+  assert.equal((await api.call("/invites/claim")).status, 405);
+  const claims = await Promise.all(Array.from({length: 4}, () => api.call("/invites/claim", claim)));
+  assert.deepEqual(claims.map((result) => result.status).sort(), [200, 404, 404, 404]);
+  const partner = claims.find((result) => result.status === 200)?.cookie;
+  assert.ok(partner);
+  assert.equal((await api.call("/me/invite", {}, {cookie: buyer})).status, 409);
+  assert.equal((await api.call("/me/invite", {}, {cookie: partner})).status, 403);
+  assert.equal((await api.call(card, undefined, {cookie: partner})).status, 202);
+  assert.equal((await api.call(card + "/input", cardInput, {cookie: partner})).status, 403);
+  const path = "/me/pair";
+  const view = (cookie: string) => api.call(path, undefined, {cookie});
+  const post = (cookie: string, action: string, body: Record<string, unknown>) => api.call(path + "/" + action, body, {cookie});
+  assert.equal((await post(buyer, "start", {revision: 0})).status, 201);
+  const revision = (await view(buyer)).body.revision;
+  const shared = [{slotId: "s1", channel: "call", minutes: 5}, {slotId: "s1", channel: "text", minutes: 15}];
+  const privateChoice = {slotId: "s6", channel: "text", minutes: 30};
+  assert.equal((await post(buyer, "submit", {revision, choices: [...shared, privateChoice]})).status, 200);
+  assert.equal((await post(partner, "submit", {revision, choices: shared})).status, 409);
+  assert.deepEqual((await view(partner)).body.ownChoices, []);
+  let current = (await view(partner)).body.revision;
+  assert.equal((await post(partner, "submit", {revision: current, choices: shared})).status, 200);
+  let partnerView = (await view(partner)).body;
+  assert.equal(partnerView.candidates.length, 2);
+  assert.ok(!JSON.stringify(partnerView).includes('"minutes":30'));
+  assert.equal(partnerView.timeZone, claim.timeZone);
+  current = partnerView.revision;
+  assert.equal((await post(partner, "submit", {revision: current, choices: [...shared, shared[0]]})).body.revision, current);
+  assert.equal((await post(partner, "submit", {revision: current, choices: [privateChoice]})).body.error, "submissions_sealed");
+  assert.equal((await post(buyer, "accept", {revision: current, candidateId: "s6:text:30"})).status, 422);
+  assert.equal((await post(buyer, "accept", {revision: current, candidateId: "s1:call:5"})).status, 202);
+  assert.equal((await post(partner, "accept", {revision: current, candidateId: "s1:text:15"})).status, 202);
+  assert.equal((await view(buyer)).body.agreement, null);
+  assert.equal((await post(partner, "accept", {revision: current, candidateId: "s1:call:5"})).status, 200);
+  assert.equal((await view(buyer)).body.agreement.candidate.id, "s1:call:5");
+  assert.equal((await post(partner, "withdraw", {revision: current})).status, 200);
+  assert.equal((await view(buyer)).body.agreement, null);
+  assert.equal((await api.call(card, undefined, {cookie: buyer})).status, 200);
+  current = (await view(buyer)).body.revision;
+  const votes = await Promise.all([buyer, partner].map((key) => post(key, "accept", {
+    revision: current, candidateId: "s1:call:5",
+  })));
+  assert.deepEqual(votes.map((result) => result.status).sort(), [200, 202]);
+  assert.equal((await post(buyer, "checkin", {revision: current, response: "kept", stopContact: false})).status, 409);
+  f.advance(72 * 60);
+  assert.equal((await post(buyer, "checkin", {revision: current, response: "kept", stopContact: false})).status, 200);
+  partnerView = (await view(partner)).body;
+  assert.equal(partnerView.checkin.own, null);
+  assert.equal(partnerView.checkin.joint, null);
+  assert.equal((await post(partner, "checkin", {revision: current, response: "adjust", stopContact: false})).status, 200);
+  assert.deepEqual((await view(partner)).body.checkin.joint, {own: "adjust", partner: "kept"});
+  assert.equal((await post(partner, "checkin", {revision: current, response: "skip", stopContact: true})).status, 200);
+  assert.equal((await view(buyer)).status, 410);
+  assert.equal((await api.call(card, undefined, {cookie: buyer})).status, 200);
+  const other = await cardPurchase();
+  assert.equal((await other.api.call(path, undefined, {cookie: other.cookie})).body.agreement, undefined);
+  assert.equal((await db.select().from(rooms).where(eq(rooms.orderId, orderId))).length, 1);
+});
+
+
+test("product throttling is persistent, scope-separated and clock bounded", async () => {
+  const f = fixture();
+  const consume = productRate(db, "synthetic rate fixture key", f.clock);
+  const rules = await Promise.all(Array.from({length: 12}, () => consume("invite-claim", "127.0.0.74")));
+  assert.equal(rules.filter((code) => code === 200).length, 10);
+  assert.equal(await consume("invite-claim", "::ffff:127.0.0.74"), 429);
+  assert.equal(await consume("invite-create", "127.0.0.74"), 200);
+  assert.equal(await consume("invite-claim", "not-a-trusted-ip"), 503);
+  f.advance(10);
+  assert.equal(await consume("invite-claim", "127.0.0.74"), 200);
+  assert.throws(() => createRuntime({NODE_ENV: "production", B2C_ORIGIN: "https://b2c.example.test",
+    B2C_PAYMENT_MODE: "synthetic"}), /sandbox_payment_mode_required/);
+});
+
+test("AI reservations use the paid buyer and a shared monthly ceiling, then recheck after refund", async () => {
+  const {f, api, orderId, transactionId} = await cardPurchase();
+  const [room] = await db.select().from(rooms).where(eq(rooms.orderId, orderId));
+  const [member] = await db.select().from(members).where(eq(members.roomId, room.id));
+  const reportId = randomUUID();
+  await db.insert(aiReports).values({id: reportId, orderId, roomId: room.id, memberId: member.id,
+    revision: 0, consentVersion: "ai-v1", consentAt: f.clock(), expiresAt: room.expiresAt, requestHash: "fixture"});
+  const [job] = await db.insert(jobs).values({orderId, kind: "ai_report", revision: 0, attempts: 1,
+    leaseUntil: new Date(+f.clock() + 60_000), payload: {reportId}}).returning();
+  const zero = createAiLeaseStore(db, {monthlyCents: 0, requestCapCents: 1}, f.clock);
+  assert.equal(await zero.reserve(job.id, 1), "budget");
+  const store = createAiLeaseStore(db, {monthlyCents: 1, requestCapCents: 1}, f.clock);
+  const input = {schemaVersion: aiSchema, promptVersion: aiPrompt, jobId: job.id, locale: "en",
+    model: aiModels[0], maxOutputTokens: 600,
+    facts: {eventType: "Paused the conversation", goal: "Find a time", tone: "warm", stopContact: false}};
+  const provider = {...syntheticAiProvider, async infer(...args: Parameters<typeof syntheticAiProvider.infer>) {
+    assert.equal(await store.reserve(job.id, 1), "duplicate");
+    assert.equal((await api.postEvent(adjustment(f, transactionId))).status, 200);
+    return syntheticAiProvider.infer(...args);
+  }};
+  assert.equal(await processAiLease({env: {B2C_AI_ENABLED: "true"}, input, attempt: 1, consentVersion: "ai-v1", store,
+    provider}), "inactive");
+  assert.equal((await db.select().from(aiReports).where(eq(aiReports.id, reportId)))[0].output, null);
+  assert.equal((await db.select().from(aiReservations).where(eq(aiReservations.jobId, job.id))).length, 1);
+  assert.equal(await store.reserve(job.id, 1), "inactive");
 });

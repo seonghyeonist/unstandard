@@ -53,6 +53,7 @@ export const rooms = schema.table("rooms", {
   orderId: uuid("order_id").notNull().references(() => orders.id).unique(),
   expiresAt: stamp("expires_at").notNull(),
   revokedAt: stamp("revoked_at"),
+  pairStoppedAt: stamp("pair_stopped_at"),
 }, (t) => [index("rooms_expiration").on(t.expiresAt)]);
 
 export const members = schema.table("members", {
@@ -129,6 +130,20 @@ export const votes = schema.table("votes", {
   check("votes_revision", sql`${t.revision} >= 0`),
 ]);
 
+export const checkins = schema.table("checkins", {
+  roomId: uuid("room_id").notNull(),
+  roundId: uuid("round_id").notNull(),
+  memberId: uuid("member_id").notNull(),
+  revision: integer("revision").notNull(),
+  response: text("response", {enum: ["kept", "adjust", "skip"]}).notNull(),
+  submittedAt: stamp("submitted_at").notNull(),
+}, (t) => [
+  unique("checkins_round_member_revision").on(t.roundId, t.memberId, t.revision),
+  foreignKey({name: "checkins_round_scope", columns: [t.roomId, t.roundId], foreignColumns: [rounds.roomId, rounds.id]}).onDelete("cascade"),
+  foreignKey({name: "checkins_member_scope", columns: [t.roomId, t.memberId], foreignColumns: [members.roomId, members.id]}).onDelete("cascade"),
+  check("checkins_response", sql`${t.response} in ('kept', 'adjust', 'skip')`),
+]);
+
 export const cards = schema.table("cards", {
   id: uuid("id").defaultRandom().primaryKey(),
   roomId: uuid("room_id").notNull().references(() => rooms.id, { onDelete: "cascade" }),
@@ -161,6 +176,37 @@ export const jobs = schema.table("jobs", {
   unique("jobs_order_kind_revision").on(t.orderId, t.kind, t.revision),
   index("jobs_open_lease").on(t.leaseUntil).where(sql`${t.finishedAt} is null`),
   check("jobs_attempts", sql`${t.attempts} between 0 and 3 and ${t.revision} >= 0`),
+]);
+
+export const aiReports = schema.table("ai_reports", {
+  id: uuid("id").primaryKey(),
+  orderId: uuid("order_id").notNull().references(() => orders.id),
+  roomId: uuid("room_id").notNull(),
+  memberId: uuid("member_id").notNull(),
+  revision: integer("revision").notNull(),
+  consentVersion: text("consent_version").notNull(),
+  consentAt: stamp("consent_at").notNull(),
+  requestHash: text("request_hash").notNull(),
+  expiresAt: stamp("expires_at").notNull(),
+  output: jsonb("output").$type<Record<string, unknown>>(),
+  finishedAt: stamp("finished_at"),
+}, (t) => [
+  unique("ai_reports_order_revision").on(t.orderId, t.revision),
+  foreignKey({name: "ai_reports_member_scope", columns: [t.roomId, t.memberId],
+    foreignColumns: [members.roomId, members.id]}).onDelete("cascade"),
+  check("ai_reports_consent", sql`${t.consentVersion} = 'ai-v1' and ${t.revision} >= 0`),
+]);
+
+// Spend reservations retain only a random attempt key and bounded accounting metadata.
+export const aiReservations = schema.table("ai_reservations", {
+  jobId: uuid("job_id").notNull(),
+  attempt: integer("attempt").notNull(),
+  period: text("period").notNull(),
+  capCents: integer("cap_cents").notNull(),
+}, (t) => [
+  unique("ai_reservations_attempt").on(t.jobId, t.attempt),
+  index("ai_reservations_period").on(t.period),
+  check("ai_reservations_limits", sql`${t.attempt} between 1 and 3 and ${t.capCents} > 0`),
 ]);
 
 export const invites = schema.table("invites", {

@@ -1,21 +1,50 @@
-import { and, desc, eq } from "drizzle-orm";
+import { randomBytes } from "node:crypto";
+import { and, desc, eq, gt, isNull } from "drizzle-orm";
 import type { Database } from "../db/client.mts";
-import { cards, members, orders, rooms, sessions } from "../db/schema.mts";
-import { entitlementExpiresAt } from "./session.mts";
+import { cards, invites, jobs, members, orders, rooms, sessions } from "../db/schema.mts";
+import { digestToken, entitlementExpiresAt, issueSession } from "./session.mts";
+
+import { accessPair, type PairOperation } from "./pair-repository.mts";
+import type { CardInput } from "./personal-card.mts";
 
 type Operation =
+  | PairOperation
   | {type: "room"; roomId: string}
   | {type: "card"}
+  | {type: "card_input"; input: CardInput}
+  | {type: "invite"}
   | {type: "locale"; roomId: string; revision: number; locale: "en" | "ko"};
 
 export function createRepository(db: Database, clock = () => new Date()) {
   return {
+    async claimInvite(token: string, locale: "en" | "ko", timeZone: string) {
+      return db.transaction(async (tx) => {
+        const digest = digestToken(token);
+        const [candidate] = await tx.select({roomId: rooms.id, orderId: orders.id})
+          .from(invites).innerJoin(rooms, eq(invites.roomId, rooms.id)).innerJoin(orders, eq(rooms.orderId, orders.id))
+          .where(eq(invites.digest, digest));
+        if (!candidate) return null;
+        const [order] = await tx.select().from(orders).where(eq(orders.id, candidate.orderId)).for("update");
+        if (!order || order.state !== "paid" || !order.paidAt) return null;
+        const [room] = await tx.select().from(rooms).where(eq(rooms.id, candidate.roomId)).for("update");
+        const now = clock();
+        if (!room || room.revokedAt || room.pairStoppedAt || entitlementExpiresAt(order.paidAt, room.expiresAt) <= now) return null;
+        const [used] = await tx.update(invites).set({usedAt: now}).where(and(eq(invites.digest, digest),
+          isNull(invites.revokedAt), isNull(invites.usedAt), gt(invites.expiresAt, now))).returning({roomId: invites.roomId});
+        if (!used) return null;
+        const [partner] = await tx.insert(members).values({roomId: room.id, role: "partner", locale, timeZone})
+          .onConflictDoNothing().returning({id: members.id});
+        return partner ? issueSession(tx, partner.id, clock) : null;
+      });
+    },
     async access(digest: string, operation: Operation) {
       return db.transaction(async (tx) => {
         const [owner] = await tx.select({
           roomId: rooms.id,
+          orderId: orders.id,
           roomExpiresAt: rooms.expiresAt,
           roomRevokedAt: rooms.revokedAt,
+          pairStoppedAt: rooms.pairStoppedAt,
           state: orders.state,
           paidAt: orders.paidAt,
           memberId: members.id,
@@ -23,6 +52,7 @@ export function createRepository(db: Database, clock = () => new Date()) {
           role: members.role,
           locale: members.locale,
           revision: members.revision,
+          timeZone: members.timeZone,
           sessionExpiresAt: sessions.expiresAt,
           sessionRevokedAt: sessions.revokedAt,
         }).from(sessions)
@@ -30,12 +60,13 @@ export function createRepository(db: Database, clock = () => new Date()) {
           .innerJoin(rooms, eq(members.roomId, rooms.id))
           .innerJoin(orders, eq(rooms.orderId, orders.id))
           .where(eq(sessions.digest, digest))
-          .for(operation.type === "locale" ? "update" : "share");
+          .for(["card", "room", "pair_status"].includes(operation.type) ? "share" : "update");
+
         const now = clock();
         if (!owner || owner.sessionRevokedAt || owner.sessionExpiresAt <= now || owner.memberRevokedAt) {
           return {status: 401, body: {error: "unauthenticated"}};
         }
-        if (operation.type !== "card" && operation.roomId !== owner.roomId) {
+        if ("roomId" in operation && operation.roomId !== owner.roomId) {
           return {status: 404, body: {error: "not_found"}};
         }
         if (owner.roomRevokedAt || owner.state !== "paid" || !owner.paidAt) {
@@ -43,11 +74,51 @@ export function createRepository(db: Database, clock = () => new Date()) {
         }
         const expiresAt = entitlementExpiresAt(owner.paidAt, owner.roomExpiresAt);
         if (expiresAt <= now) return {status: 410, body: {error: "inactive_room"}};
+        if (operation.type === "invite") {
+          if (owner.pairStoppedAt) return {status: 410, body: {error: "pair_closed"}};
+          if (owner.role !== "buyer") return {status: 403, body: {error: "buyer_required"}};
+          const [card] = await tx.select({payload: cards.payload}).from(cards).where(and(eq(cards.roomId, owner.roomId),
+            eq(cards.kind, "personal"), eq(cards.ownerMemberId, owner.memberId))).orderBy(desc(cards.revision)).limit(1);
+          if (card?.payload.templateVersion !== 1 || card.payload.stopContact !== false) {
+            return {status: 409, body: {error: "invite_unavailable"}};
+          }
+          const [partner] = await tx.select({id: members.id}).from(members)
+            .where(and(eq(members.roomId, owner.roomId), eq(members.role, "partner")));
+          if (partner) return {status: 409, body: {error: "already_joined"}};
+          await tx.update(invites).set({revokedAt: now}).where(and(eq(invites.roomId, owner.roomId),
+            isNull(invites.usedAt), isNull(invites.revokedAt)));
+          const token = randomBytes(32).toString("base64url");
+          await tx.insert(invites).values({digest: digestToken(token), roomId: owner.roomId, expiresAt});
+          return {status: 201, body: {url: "/invite#token=" + token}};
+        }
+        if (operation.type === "card_input") {
+          if (owner.role !== "buyer") return {status: 403, body: {error: "buyer_required"}};
+          const [queued] = await tx.update(jobs)
+            .set({payload: {input: operation.input, referenceTime: now.toISOString()}})
+            .where(and(eq(jobs.orderId, owner.orderId), eq(jobs.kind, "personal_card"),
+              eq(jobs.revision, 0), isNull(jobs.payload), isNull(jobs.finishedAt)))
+            .returning({id: jobs.id});
+          if (queued) {
+            await tx.update(members).set({timeZone: operation.input.timeZone}).where(eq(members.id, owner.memberId));
+          }
+          return queued ? {status: 202, queuedOrderId: owner.orderId, body: {state: "pending"}} : {status: 409, body: {error: "already_submitted"}};
+        }
         if (operation.type === "card") {
           const [card] = await tx.select({revision: cards.revision, payload: cards.payload}).from(cards)
             .where(and(eq(cards.roomId, owner.roomId), eq(cards.kind, "personal"), eq(cards.ownerMemberId, owner.memberId)))
             .orderBy(desc(cards.revision)).limit(1);
-          return card ? {status: 200, body: card} : {status: 202, body: {state: "pending"}};
+          if (card) return {status: 200, body: card};
+          const [job] = owner.role === "buyer" ? await tx.select({attempts: jobs.attempts,
+            leaseUntil: jobs.leaseUntil, finishedAt: jobs.finishedAt, payload: jobs.payload})
+            .from(jobs).where(and(eq(jobs.orderId, owner.orderId), eq(jobs.kind, "personal_card"), eq(jobs.revision, 0))) : [];
+          if (!job) return {status: 202, body: {state: "pending"}};
+          const state = job.finishedAt || (job.attempts >= 3 && job.leaseUntil && job.leaseUntil <= now) ? "failed" :
+            job.payload ? "pending" : "input_required";
+          return {status: 202, body: {state}};
+        }
+
+        if (operation.type !== "room" && operation.type !== "locale") {
+          return accessPair(tx, owner, operation, now, expiresAt);
         }
 
         const room = {

@@ -1,6 +1,7 @@
 import { and, eq, isNull, sql } from "drizzle-orm";
 import type { Database } from "../db/client.mts";
 import { jobs, paymentRateLimits } from "../db/schema.mts";
+import { roomLifetimeMs } from "./session.mts";
 import type { MailSink, Payments } from "./payments.mts";
 
 const minute = 60_000;
@@ -22,6 +23,9 @@ export async function runPaymentJobs(db: Database, payment: Payments, send: Mail
     update b2c.orders o set payment_review = 'refund_review_undelivered'
     where o.payment_mode = ${payment.provider.mode} and o.state = 'paid' and o.payment_review is null
       and o.paid_at <= ${new Date(+now - 24 * 60 * minute).toISOString()}::timestamptz
+      and exists (select 1 from b2c.rooms r where r.order_id = o.id and r.revoked_at is null
+        and r.expires_at > ${stamp}::timestamptz
+        and o.paid_at > ${new Date(+now - roomLifetimeMs).toISOString()}::timestamptz)
       and not exists (select 1 from b2c.rooms r
         join b2c.members m on m.room_id = r.id and m.role = 'buyer'
         join b2c.cards c on c.room_id = r.id and c.owner_member_id = m.id and c.kind = 'personal'

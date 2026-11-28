@@ -97,3 +97,16 @@ blockquote { margin: 17px 0 21px; font: 550 clamp(1.4rem, 3.4vw, 2.2rem)/1.35 va
   .questions, .offer-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .offer-grid { gap: 36px; }
 }
+
+.card-screen { max-width: 680px; padding-bottom: 32px; }
+.card-fields { display: grid; gap: 12px; }
+.card-fields label { display: grid; gap: 4px; }
+.card-fields input, .card-fields select { min-height: 44px; width: 100%; padding: 6px 10px; font: inherit; }
+.card-fields .card-boundary { display: flex; align-items: center; }
+.card-fields .card-boundary input { width: 18px; }
+.card-actions { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-top: 20px; }
+#invite-link { width: 100%; min-height: 44px; padding: 8px; font: inherit; }
+.pair-screen fieldset { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; margin: 14px 0; }
+.pair-screen legend { max-width: 100%; }
+.pair-screen label { display: flex; align-items: center; gap: 4px; min-height: 44px; }
+.pair-screen button { margin: 4px 6px 4px 0; }
