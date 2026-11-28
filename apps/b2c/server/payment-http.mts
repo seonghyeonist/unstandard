@@ -43,7 +43,7 @@ async function readObject(req: HttpRequest): Promise<Record<string, unknown>> {
   }
 }
 
-export function createPaymentHandler(payment: Payments, origin: string, platformIp?: (req: HttpRequest) => string | undefined) {
+export function createPaymentHandler(payment: Payments, origin: string, platformIp?: (req: HttpRequest) => string | undefined, onCheckoutOpen?: (orderId: string) => Promise<void>) {
   return async (req: HttpRequest, res: HttpResponse, path: string) => {
     if (!routes.has(path)) return false;
     try {
@@ -100,6 +100,7 @@ export function createPaymentHandler(payment: Payments, origin: string, platform
             throw new PaymentError(422, "invalid_order");
           }
           const order = await payment.createOrder(requestKey, owner, input.locale);
+          if (order.checkoutUrl) await onCheckoutOpen?.(order.id);
           json(res, order.transactionId ? (order.created ? 201 : 200) : 202, { orderId: order.id, transactionId: order.transactionId, checkoutUrl: order.checkoutUrl });
         } else {
           if (typeof input.orderId !== "string" || !uuidPattern.test(input.orderId) || Object.keys(input).length !== 1) {

@@ -4,6 +4,7 @@ import type { Database } from "../db/client.mts";
 import { cards, invites, jobs, members, orders, rooms, sessions } from "../db/schema.mts";
 import { digestToken, entitlementExpiresAt, issueSession } from "./session.mts";
 
+import type { FunnelEvent } from "./funnel.mts";
 import { accessPair, type PairOperation } from "./pair-repository.mts";
 import type { CardInput } from "./personal-card.mts";
 
@@ -34,7 +35,7 @@ export function createRepository(db: Database, clock = () => new Date()) {
         if (!used) return null;
         const [partner] = await tx.insert(members).values({roomId: room.id, role: "partner", locale, timeZone})
           .onConflictDoNothing().returning({id: members.id});
-        return partner ? issueSession(tx, partner.id, clock) : null;
+        return partner ? {cookie: await issueSession(tx, partner.id, clock), roomId: room.id} : null;
       });
     },
     async access(digest: string, operation: Operation) {
@@ -107,7 +108,7 @@ export function createRepository(db: Database, clock = () => new Date()) {
           const [card] = await tx.select({revision: cards.revision, payload: cards.payload}).from(cards)
             .where(and(eq(cards.roomId, owner.roomId), eq(cards.kind, "personal"), eq(cards.ownerMemberId, owner.memberId)))
             .orderBy(desc(cards.revision)).limit(1);
-          if (card) return {status: 200, body: card};
+          if (card) return {status: 200, body: card, funnel: {event: "solo_view" as const, key: owner.roomId}};
           const [job] = owner.role === "buyer" ? await tx.select({attempts: jobs.attempts,
             leaseUntil: jobs.leaseUntil, finishedAt: jobs.finishedAt, payload: jobs.payload})
             .from(jobs).where(and(eq(jobs.orderId, owner.orderId), eq(jobs.kind, "personal_card"), eq(jobs.revision, 0))) : [];
@@ -118,7 +119,12 @@ export function createRepository(db: Database, clock = () => new Date()) {
         }
 
         if (operation.type !== "room" && operation.type !== "locale") {
-          return accessPair(tx, owner, operation, now, expiresAt);
+          const result = await accessPair(tx, owner, operation, now, expiresAt);
+          if (result.status !== 200) return result;
+          const event: FunnelEvent | null = operation.type === "pair_submit" ? "pair_submit" :
+            operation.type === "pair_accept" ? "agreement" :
+            operation.type === "pair_checkin" && !operation.stopContact ? "checkin" : null;
+          return event ? {...result, funnel: {event, key: owner.roomId}} : result;
         }
 
         const room = {

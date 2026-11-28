@@ -20,6 +20,7 @@ export function renderPage(locale, draft, receipt, ready) {
           <h1>${t.title}</h1>
           <p>${t.intro}</p>
           <a class="primary" href="#quiz" ${ready ? "" : "hidden"}>${t.start} <span aria-hidden="true">↓</span></a>
+          <p><a href="/?sample=1&lang=${locale}#sample-title">${locale === "ko" ? "개인 카드 예시 보기" : "Open the sample card"}</a></p>
         </div>
         <figure class="sample" aria-labelledby="sample-title">
           <figcaption id="sample-title">

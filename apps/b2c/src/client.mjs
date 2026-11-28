@@ -8,7 +8,7 @@ if (root instanceof HTMLElement) mount(root);
 /** @param {HTMLElement} root */
 function mount(root) {
   /** @type {import("./view.mjs").Locale} */
-  let locale = document.documentElement.lang === "ko" ? "ko" : "en";
+  let locale = new URLSearchParams(location.search).get("lang") === "ko" || document.documentElement.lang === "ko" ? "ko" : "en";
   /** @type {import("./view.mjs").Draft} */
   let draft = {};
   /** @type {import("./view.mjs").Receipt | null} */

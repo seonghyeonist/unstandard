@@ -6,6 +6,7 @@ import { readSessionCookie } from "./session.mts";
 import { json } from "./response.mts";
 import type { createPaymentHandler } from "./payment-http.mts";
 import { isTimeZone, parseCardInput } from "./personal-card.mts";
+import type { createFunnelRecorder } from "./funnel.mts";
 import type { ProductRateScope } from "./product-rate.mts";
 import type { PairOperation } from "./pair-repository.mts";
 import { servePair } from "./pair-page.mts";
@@ -58,6 +59,7 @@ async function readUpdate(req: HttpRequest) {
 type AppOptions = {
   payment?: ReturnType<typeof createPaymentHandler>;
   serveStatic?: boolean;
+  recordFunnel?: ReturnType<typeof createFunnelRecorder>;
   productRate?: (scope: ProductRateScope, request: HttpRequest) => Promise<number>;
   runCardJob?: (orderId: string) => Promise<void>;
 };
@@ -80,6 +82,10 @@ export function createAppHandler(repository: Repository, origin: string, options
       const asset = options.serveStatic === false ? undefined : assets.get(path);
       if (asset && (req.method === "GET" || req.method === "HEAD")) {
         const [name, contentType] = asset;
+        if (path === "/" && req.method === "GET" && options.recordFunnel) {
+          const query = new URLSearchParams(req.url?.split("?")[1]);
+          await options.recordFunnel(query.get("sample") === "1" ? "sample_view" : "landing");
+        }
         const file = await readFile(new URL(name, root));
         res.writeHead(200, {"Content-Type": contentType, "X-Content-Type-Options": "nosniff"});
         res.end(req.method === "HEAD" ? undefined : file);
@@ -116,9 +122,10 @@ export function createAppHandler(repository: Repository, origin: string, options
             (locale !== "en" && locale !== "ko") || !isTimeZone(timeZone)) {
           return json(res, 422, {error: "invalid_input"});
         }
-        const cookie = await repository.claimInvite(token, locale, timeZone);
-        if (!cookie) return json(res, 404, {error: "invite_unavailable"});
-        res.setHeader("Set-Cookie", cookie);
+        const claimed = await repository.claimInvite(token, locale, timeZone);
+        if (!claimed) return json(res, 404, {error: "invite_unavailable"});
+        await options.recordFunnel?.("invite_claim", claimed.roomId);
+        res.setHeader("Set-Cookie", claimed.cookie);
         return json(res, 200, {state: "joined"});
       }
       if (!digest) return json(res, 401, {error: "unauthenticated"});
@@ -145,6 +152,9 @@ export function createAppHandler(repository: Repository, origin: string, options
           } else operation = {type: "pair_withdraw", revision};
         }
         const result = await repository.access(digest, operation);
+        if ("funnel" in result && result.funnel) {
+          await options.recordFunnel?.(result.funnel.event, result.funnel.key);
+        }
         return json(res, result.status, result.body);
       }
       if (invite) {
@@ -174,6 +184,7 @@ export function createAppHandler(repository: Repository, origin: string, options
       }
 
       const result = await repository.access(digest, match ? {type: "room", roomId: match[1].toLowerCase()} : {type: "card"});
+      if ("funnel" in result && result.funnel) await options.recordFunnel?.(result.funnel.event, result.funnel.key);
       return json(res, result.status, result.body);
     } catch {
       console.error("b2c_request_failed");

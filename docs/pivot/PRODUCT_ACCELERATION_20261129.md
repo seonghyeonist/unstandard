@@ -10,7 +10,7 @@
 | 개인정보 보존 | PARTIAL PASS | 14일 즉시 접근 차단, 로컬 관계 데이터 삭제와 원장 보존, 만료·환불·Origin·권한 회귀. 결제 전 개인 입력을 수집하지 않는다. 운영 daily purge 및 외부 삭제 기록 연계, 백업 복원 리허설은 남아 있다. |
 | UX | SYNTHETIC PASS | 두 Chromium 컨텍스트에서 무료 진단 → 테스트 경계의 결제 확인 → 카드 → 초대 → 공동 후보 → 합의 → 체크인. 정적 진단은 상호작용 중 네트워크를 사용하지 않는다. |
 | 선택형 AI | PARTIAL PASS | 기본 OFF 계약, 합성 Provider, Modal 어댑터, DB 권한·비용 예약·attempt 검증, 20개 EN/KO 사례와 CPU 평가 하네스. 사용자용 AI 신청·조회, 디스패처 연결, 실제 Qwen/BGE/Modal 검증은 NOT RUN. |
-| 퍼널 | PARTIAL PASS | 루프백 집계에서 paid는 주문 원장 paid_at만 사용한다. 브라우저 landing/sample/solo 보기 및 Checkout 열림 이벤트의 영속 계측과 보존기간 이후 코호트 집계가 남아 있다. |
+| 퍼널 | SYNTHETIC PASS | Node 경로의 landing, sample_view, checkout_open, solo_view, invite_claim, pair_submit, agreement, checkin을 익명 이벤트로 기록한다. paid는 주문 원장 paid_at만 사용한다. 정적 서버리스 랜딩의 계측 및 실제 사용 코호트 검증은 남아 있다. |
 | Docker·원격 CI | BLOCKED / NOT RUN | 로컬 OCI 데몬의 소켓 권한 제한으로 Docker build/run은 차단됐다. 운영 의존성만 설치한 Node 런타임 smoke와 로컬 CI는 별도로 확인한다. 제품 브랜치에는 기존 P2 워크플로가 매치되지 않는다. |
 
 ## 재현

@@ -6,10 +6,11 @@ import { randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import { eq, sql } from "drizzle-orm";
 import { connectDatabase, databaseTarget, type Database } from "../db/client.mts";
-import { aiReports, aiReservations, cards, jobs, members, orders, paymentEvents, recoveryTokens, rooms, sessions } from "../db/schema.mts";
+import { aiReports, aiReservations, cards, funnelEvents, jobs, members, orders, paymentEvents, recoveryTokens, rooms, sessions } from "../db/schema.mts";
 import { createAppHandler, createAppServer } from "../server/http.mts";
 import { createPaymentHandler } from "../server/payment-http.mts";
 import { signFixture, sku, SyntheticPaymentProvider, type Adjustment, type PaymentEvent } from "../server/payment-provider.mts";
+import { createFunnelRecorder } from "../server/funnel.mts";
 import { createAiLeaseStore } from "../server/ai-lease-store.mts";
 import { aiModels, aiPrompt, aiSchema } from "../server/ai-contract.mts";
 import { syntheticAiProvider } from "../server/ai-provider.mts";
@@ -32,11 +33,18 @@ const platform = "/webhooks/polar";
 const card = "/me/card";
 const path = "/api/b2c";
 
+class BrowserCheckoutFixture extends SyntheticPaymentProvider {
+  override async createTransaction(order: Parameters<SyntheticPaymentProvider["createTransaction"]>[0]) {
+    const transaction = await super.createTransaction(order);
+    return {...transaction, checkoutUrl: "https://checkout.example.test/fixture"};
+  }
+}
+
 let fixtureNetwork = 1;
 function fixture() {
   let now = new Date("2026-11-20T00:00:00Z");
   const clock = () => now;
-  const provider = new SyntheticPaymentProvider(secret, clock);
+  const provider = new BrowserCheckoutFixture(secret, clock);
   const payment = createPayments(db, provider, "synthetic token key", "http://localhost", clock);
   return { provider, payment, clock, advance: (minutes: number) => { now = new Date(+now + minutes * 60_000); } };
 }
@@ -64,7 +72,8 @@ async function app(f: ReturnType<typeof fixture>, payment = f.payment, fixedIp =
   const origin = "http://localhost";
   const server = createAppServer(createRepository(db, f.clock), origin, {
     payment: createPaymentHandler(payment, origin,
-      (req) => fixedIp ? "127.0.0.1" : req.headers["x-test-ip"]?.toString()),
+      (req) => fixedIp ? "127.0.0.1" : req.headers["x-test-ip"]?.toString(),
+      (orderId) => createFunnelRecorder(db, "synthetic")("checkout_open", orderId)),
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -414,10 +423,11 @@ test("Chromium 360px takes the free diagnosis through synthetic paid card, invit
     const address = server.address();
     assert.ok(address && typeof address === "object");
     const origin = `http://127.0.0.1:${address.port}`;
-    server.on("request", createAppHandler(createRepository(db, f.clock), origin));
+    server.on("request", createAppHandler(createRepository(db, f.clock), origin, {recordFunnel: createFunnelRecorder(db, "synthetic")}));
     const browser = await chromium.launch({executablePath: process.env.B2C_BROWSER});
     try {
-      const context = await browser.newContext({viewport: {width: 360, height: 800}, locale: "ko-KR"});
+      const context = await browser.newContext({viewport: {width: 360, height: 800}, locale: "ko-KR",
+        permissions: ["clipboard-read", "clipboard-write"]});
       const page = await context.newPage();
       const errors: string[] = [];
       page.on("pageerror", (error) => errors.push(error.message));
@@ -425,6 +435,10 @@ test("Chromium 360px takes the free diagnosis through synthetic paid card, invit
       page.on("request", (request) => { if (request.method() !== "GET") writes.push(request.url()); });
       await page.goto(origin);
       await expect(page.locator(".sample")).toBeVisible();
+      await Promise.all([
+        page.waitForURL("**/?sample=1&lang=en#sample-title"),
+        page.getByRole("link", {name: "Open the sample card"}).click(),
+      ]);
       await expect(page.getByRole("link", {name: "Start my free receipt"})).toBeVisible();
       for (const axis of ["pace", "boundary", "expression", "reality", "commitment", "confidence"]) {
         await page.locator("#score-" + axis).selectOption("3");
@@ -445,7 +459,9 @@ test("Chromium 360px takes the free diagnosis through synthetic paid card, invit
       await expect(page.getByRole("status")).toHaveText("카드가 준비됐어요.");
       await page.locator("#card-tone").selectOption("firm");
       await expect(page.locator("#card-message")).toContainText("내가 원하는 건");
-      await expect(page.getByRole("button", {name: "문장 복사"})).toBeVisible();
+      await page.getByRole("button", {name: "문장 복사"}).click();
+      await expect(page.getByRole("status")).toHaveText("복사했어요.");
+      assert.equal(await page.evaluate(() => navigator.clipboard.readText()), await page.locator("#card-message").textContent());
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 360);
       assert.equal(errors.length, 0);
       if (process.env.B2C_CARD_SCREENSHOT) {
@@ -492,6 +508,9 @@ test("Chromium 360px takes the free diagnosis through synthetic paid card, invit
       await guest.getByRole("button", {name: "Adjust", exact: true}).click();
       await expect(guest.getByText("Partner’s check-in: Kept")).toBeVisible();
       assert.equal(errors.length, 0);
+      const observed = await db.select({event: funnelEvents.event}).from(funnelEvents).where(eq(funnelEvents.mode, "synthetic"));
+      assert.deepEqual([...new Set(observed.map(({event}) => event))].sort(),
+        ["agreement", "checkin", "checkout_open", "invite_claim", "landing", "pair_submit", "sample_view", "solo_view"]);
       if (process.env.B2C_PAIR_SCREENSHOT) {
         await guest.screenshot({path: process.env.B2C_PAIR_SCREENSHOT, fullPage: true});
       }

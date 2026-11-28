@@ -238,3 +238,19 @@ export const paymentRateLimits = schema.table("payment_rate_limits", {
   count: integer("count").notNull(),
   expiresAt: stamp("expires_at").notNull(),
 }, (t) => [index("payment_rate_limits_expires").on(t.expiresAt)]);
+
+
+export const funnelEvents = schema.table("funnel_events", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  event: text("event", {enum: ["landing", "sample_view", "checkout_open", "solo_view", "invite_claim",
+    "pair_submit", "agreement", "checkin"]}).notNull(),
+  mode: text("mode", {enum: ["synthetic", "sandbox"]}).notNull(),
+  dedupeKey: text("dedupe_key"),
+  recordedAt: stamp("recorded_at").notNull().defaultNow(),
+}, (t) => [
+  unique("funnel_event_dedupe").on(t.dedupeKey),
+  index("funnel_event_cohort").on(t.mode, t.recordedAt, t.event),
+  check("funnel_event_name", sql`${t.event} in ('landing','sample_view','checkout_open','solo_view','invite_claim','pair_submit','agreement','checkin')`),
+  check("funnel_event_mode", sql`${t.mode} in ('synthetic','sandbox')`),
+  check("funnel_event_key", sql`${t.dedupeKey} ~ '^[a-f0-9]{64}$'`),
+]);
