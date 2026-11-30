@@ -1,3 +1,9 @@
+# Current restart point — 2026-11-30 KST
+
+**Polar Sandbox E2E PASS** on execution SHA `7141b09c4704e287524511365b69c7b75575f20c` and [Run 46344806399](https://github.com/seonghyeonist/unstandard/actions/runs/46344806399/job/141605000198). Checkout `63229620-916f-4fde-96d4-98ac302fd221` mapped to one paid USD 9.79 test order. The same order was fully refunded, both signed events were recorded, both buyer sessions were revoked, and temporary resources were retired. The 11/28 diagnosis is retained below as historical evidence. Current verification and integration evidence is in [P2_SANDBOX_E2E_20261130.md](P2_SANDBOX_E2E_20261130.md).
+
+---
+
 # Current restart point — 2026-11-28 KST
 
 - Sandbox attempt [46130363217](https://github.com/seonghyeonist/unstandard/actions/runs/46130363217/job/140934303801) followed verified terminal reconciliation of the previous Checkout. App checkout creation returned 201, the Hosted Checkout loaded and the test-card fields passed public validation. The Pay automation call returned once. The page recorded no trusted click, no native form submit, and no classified confirmation request.

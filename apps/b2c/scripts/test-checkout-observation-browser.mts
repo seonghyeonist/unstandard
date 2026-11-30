@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { chromium } from "@playwright/test";
+import { prepareKeyboardPay } from "./checkout-keyboard.mts";
 import { observeCheckout, observePayControl, stripeFieldState } from "./checkout-observation.mts";
 
 const origin = "https://checkout.example.test";
@@ -18,6 +19,7 @@ try {
       if (route.request().method() === "POST") return route.fulfill({ status: 204 });
       return route.fulfill({ contentType: "text/html", body: '<input required aria-label="Card" aria-invalid="true">' });
     }
+    if (url.origin === origin && url.pathname === "/accepted") return route.fulfill({body: "Next document"});
     if (url.pathname.endsWith("/confirm")) return route.abort("aborted");
     return route.fulfill({ status: route.request().method() === "OPTIONS" ? 204 : 422, headers: {
       "access-control-allow-origin": origin,
@@ -76,6 +78,40 @@ try {
   const readNavigated = await observePayControl(pay);
   await page.goto(origin);
   assert.deepEqual(await readNavigated(), { trusted_click: "unverified", native_submit: "unverified" });
+
+  const probe = await context.newPage();
+  await probe.goto(origin);
+  const probePay = probe.getByRole("button", {name: "Pay now", exact: true});
+  await probe.setContent('<form method="post" action="/accepted"><button>Pay now</button></form>');
+  const keyboard = await prepareKeyboardPay(probe, probePay, origin);
+  const navigation = probe.waitForURL(origin + "/accepted");
+  await keyboard.activateOnce();
+  await navigation;
+  await assert.rejects(keyboard.activateOnce(), /already_attempted/);
+  assert.deepEqual(await keyboard.finish(), {
+    attempted: true, main_document_navigated: true, original_document_readable: false,
+    space_down: true, space_up: true, trusted_click: true, native_submit: true, form_invalid: "unverified",
+  });
+
+  await probe.setContent('<form onsubmit="event.preventDefault()"><button>Pay now</button></form>');
+  const replaced = await prepareKeyboardPay(probe, probePay, origin);
+  await probePay.evaluate((control) => control.replaceWith(control.cloneNode(true)));
+  await assert.rejects(replaced.activateOnce(), /target_not_verified/);
+  assert.equal((await replaced.finish()).attempted, false);
+
+  await probe.setContent('<button>Pay now</button><div style="position:fixed;inset:0"></div>');
+  const covered = await prepareKeyboardPay(probe, probePay, origin);
+  await assert.rejects(covered.activateOnce(), /target_not_verified/);
+  assert.equal((await covered.finish()).attempted, false);
+  await assert.rejects(prepareKeyboardPay(probe, probePay, "https://wrong.example.test"), /wrong Pay frame/);
+
+  await probe.setContent('<form action="/confirm" method="post"><button>Pay now</button></form>');
+  const events = await prepareKeyboardPay(probe, probePay, origin);
+  const cancelled = probe.waitForEvent("requestfailed", (r) => r.method() === "POST");
+  await events.activateOnce();
+  assert.match((await cancelled).failure()?.errorText ?? "", /ERR_ABORTED/);
+  assert.equal((await events.finish()).trusted_click, true);
+  await probe.close();
 
   const child = page.frameLocator("iframe").getByRole("textbox", { name: "Card" });
   await child.evaluate(async (node, secret) => {

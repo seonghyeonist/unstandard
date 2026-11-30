@@ -155,12 +155,12 @@ await summarize(statusOnly ? "polar_sandbox_checkout_status" : "polar_temporary_
   const paymentReader = readToken
     ? createPolar({ accessToken: readToken, environment: "sandbox", timeout: 10 })
     : undefined;
-  const reconcile = () => reconcileSandboxHistory(
+  const reconcile = (checkoutId = priorCheckoutId) => reconcileSandboxHistory(
     {
       checkouts: catalog.client.checkouts, orders: catalog.client.orders, refunds: catalog.client.refunds,
       payments: paymentReader?.payments ?? catalog.client.payments,
     },
-    organizationId, productId, priorCheckoutId,
+    organizationId, productId, checkoutId,
     paymentReader ? (checkoutId) => paymentReader.checkouts.get(checkoutId) : undefined,
   );
   if (statusOnly) {
@@ -203,10 +203,13 @@ await summarize(statusOnly ? "polar_sandbox_checkout_status" : "polar_temporary_
   const tunnel = spawn(required("B2C_CLOUDFLARED"), ["tunnel", "--no-autoupdate", "--protocol", "http2", "--url",
     "http://127.0.0.1:" + localPort], { env: { PATH: process.env.PATH }, stdio: ["ignore", "pipe", "pipe"] });
   let endpoint: string | undefined;
+  let activeOrigin: string | undefined;
+  let newCheckout: string | undefined;
   let server: ReturnType<typeof createServer> | undefined;
   let ready = false;
   try {
     const origin = await tunnelOrigin(tunnel);
+    activeOrigin = origin;
     console.log(JSON.stringify({ layer: "polar_temporary_https", status: "PASS", stage: "temporary_origin_assigned" }));
     server = createServer({ requestTimeout: 30_000 }, (req, res) => {
       if (!ready) {
@@ -253,9 +256,26 @@ await summarize(statusOnly ? "polar_sandbox_checkout_status" : "polar_temporary_
       delete env.B2C_POLAR_E2E_WEBHOOK_TOKEN;
       delete env.B2C_POLAR_PAYMENT_READ_TOKEN;
       const checkout = spawn(process.execPath, [new URL("./checkout-sandbox.mts", import.meta.url).pathname],
-        { env, stdio: ["ignore", "inherit", "inherit"] });
+        { env, stdio: ["ignore", "inherit", "inherit", "ipc"] });
+      checkout.on("message", (message: unknown) => {
+        if (message && typeof message === "object" && "checkoutId" in message &&
+            typeof message.checkoutId === "string" && /^[a-f0-9-]{36}$/.test(message.checkoutId)) {
+          newCheckout ??= message.checkoutId;
+        }
+      });
       checkout.once("error", reject).once("exit", resolve);
     });
+    if (result !== 0 && newCheckout) {
+      // Keep the same listener and ledger available through a last correlation window.
+      // This path never creates a Checkout or calls Pay again.
+      for (const seconds of [0, 30, 45]) {
+        if (seconds) await delay(seconds * 1000);
+        const latest = await reconcile(newCheckout).catch(() => null);
+        console.log(JSON.stringify({layer: "polar_temporary_https", stage: "post_failure_reconciliation",
+          observed_at: new Date().toISOString(), ...latest, ...(latest ? {} : {status: "BLOCKED"})}));
+        if (latest?.order_state === "fully_refunded" || latest?.checkout_status === "expired") break;
+      }
+    }
     if (result === 78) throw new Blocked("checkout_rehearsal_blocked");
     if (result !== 0) throw new Error("checkout_rehearsal_failed");
     return { checkout_refund: "PASS" };
@@ -268,7 +288,22 @@ await summarize(statusOnly ? "polar_sandbox_checkout_status" : "polar_temporary_
       }
     } finally {
       server?.close();
+      server?.closeAllConnections();
+      const closed = tunnel.exitCode !== null || tunnel.signalCode !== null ? Promise.resolve(true) :
+        new Promise<boolean>((resolve) => {
+          const timeout = setTimeout(() => resolve(false), 12_000);
+          tunnel.once("exit", () => { clearTimeout(timeout); resolve(true); });
+        });
       tunnel.kill();
+      if (!await closed) tunnel.kill("SIGKILL");
+      if (activeOrigin) {
+        const reply = await fetch(activeOrigin + "/checkout", {redirect: "error", signal: AbortSignal.timeout(7000)})
+          .catch(() => null);
+        const isolated = Boolean(reply && [404, 502, 503, 504, 530].includes(reply.status));
+        console.log(JSON.stringify({layer: "polar_temporary_https", stage: "external_ingress_shutdown",
+          status: isolated ? "PASS" : "BLOCKED", http_status: reply?.status}));
+        if (!isolated && !process.exitCode) throw new Blocked("external_ingress_shutdown_unverified");
+      }
     }
   }
 });
