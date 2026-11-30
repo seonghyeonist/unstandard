@@ -1,13 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { chromium, type Page } from "@playwright/test";
+import { chromium, type BrowserContext, type Page } from "@playwright/test";
 import { createPolar } from "@polar-sh/sdk/2026-10";
 import { and, eq } from "drizzle-orm";
 import { connectDatabase, databaseTarget, type Database } from "../db/client.mts";
-import { cards, members, orders, paymentEvents, rooms } from "../db/schema.mts";
+import { cards, jobs, members, orders, paymentEvents, rooms } from "../db/schema.mts";
 import { loadPaymentConfig } from "../server/payment-config.mts";
+import { createPayments } from "../server/payments.mts";
 import { cookieName } from "../server/session.mts";
 import { hostedSandboxCheckout } from "../server/polar-provider.mts";
-import { observeCheckout, observePayControl, stripeFieldState } from "./checkout-observation.mts";
+import { observeCheckout, stripeFieldState } from "./checkout-observation.mts";
+import { prepareKeyboardPay } from "./checkout-keyboard.mts";
 import { allowWrites, Blocked, delay, required, summarize } from "./sandbox-helpers.mts";
 
 function stage(name: string, status = "PASS", httpStatus?: number) {
@@ -77,7 +79,7 @@ async function enterCardField(page: Page, label: RegExp, digits: string, code: s
 
 async function verifyLedger(db: Database, orderId: string, checkoutId: string, state: "paid" | "refunded") {
   const eventType = state === "paid" ? "transaction.completed" : "adjustment.updated";
-  const [entry] = await db.select({ state: orders.state, revokedAt: rooms.revokedAt })
+  const [entry] = await db.select({ state: orders.state, revokedAt: rooms.revokedAt, eventId: paymentEvents.id, receivedAt: paymentEvents.receivedAt })
     .from(orders).innerJoin(rooms, eq(rooms.orderId, orders.id))
     .innerJoin(paymentEvents, and(eq(paymentEvents.orderId, orders.id),
       eq(paymentEvents.providerTx, checkoutId), eq(paymentEvents.type, eventType)))
@@ -85,12 +87,15 @@ async function verifyLedger(db: Database, orderId: string, checkoutId: string, s
   if (!entry || entry.state !== state || Boolean(entry.revokedAt) !== (state === "refunded")) {
     throw new Error("sandbox_signed_webhook_ledger_mismatch");
   }
-  stage(state === "paid" ? "signed_paid_webhook_ledger" : "signed_refund_webhook_ledger");
+  const delivery = /^[A-Za-z0-9_-]{1,100}$/.test(entry.eventId) ? entry.eventId : undefined;
+  console.log(JSON.stringify({layer: "polar_sandbox_checkout", status: "PASS",
+    stage: state === "paid" ? "signed_paid_webhook_ledger" : "signed_refund_webhook_ledger",
+    app_order_id: orderId, checkout_id: checkoutId, delivery_id: delivery, received_at: entry.receivedAt.toISOString()}));
 }
 
 await summarize("polar_sandbox_checkout_refund", async () => {
   allowWrites("checkout-b2c-polar-sandbox");
-  const { origin, provider } = loadPaymentConfig(process.env, true);
+  const { origin, provider, tokenKey } = loadPaymentConfig(process.env, true);
   const organizationId = required("B2C_POLAR_ORGANIZATION_ID");
   const refundToken = required("B2C_POLAR_E2E_REFUND_TOKEN");
   if (!/^polar_oat_[a-z0-9_-]+$/i.test(refundToken) || refundToken === required("B2C_POLAR_ACCESS_TOKEN")) {
@@ -116,6 +121,8 @@ await summarize("polar_sandbox_checkout_refund", async () => {
     .catch(() => { throw new Blocked("sandbox_browser_launch_failed"); });
   stage("browser_launched");
   const ledger = verifyLocalLedger ? connectDatabase() : undefined;
+  const startedAt = Date.now();
+  let recovered: BrowserContext | undefined;
   let diagnostics: ReturnType<typeof observeCheckout> | undefined;
   try {
     const context = await browser.newContext({ locale: "en-US",
@@ -159,13 +166,15 @@ await summarize("polar_sandbox_checkout_refund", async () => {
     }
     await page.waitForURL((url) => url.origin === destination.origin && url.pathname === destination.pathname,
       { timeout: 20_000 }).catch(() => { throw new Blocked("sandbox_hosted_checkout_not_reached"); });
+    process.send?.({ checkoutId: transactionId });
     const providerCheckout = await provider.client.checkouts.get(transactionId);
     if (providerCheckout.id !== transactionId || providerCheckout.organization_id !== organizationId ||
         providerCheckout.product_id !== required("B2C_POLAR_PRODUCT_ID") ||
         providerCheckout.metadata.b2c_order_id !== orderId || providerCheckout.status !== "open") {
       throw new Error("sandbox_checkout_mapping_mismatch");
     }
-    stage("polar_checkout_opened");
+    console.log(JSON.stringify({ layer: "polar_sandbox_checkout", status: "PASS", stage: "polar_checkout_opened",
+      checkout_id: transactionId, app_order_id: orderId, observed_at: new Date().toISOString() }));
     // Polar can require a full US address even when checkout creation requests country only.
     // Seed the synthetic purchaser details for this checkout, then use the hosted form for the card.
     // Polar validates DNS deliverability. Gmail has MX records, but cannot assign hyphenated usernames.
@@ -218,24 +227,28 @@ await summarize("polar_sandbox_checkout_refund", async () => {
       throw new Blocked("sandbox_stripe_component_completion_unverified");
     }
     const payButton = page.getByRole("button", { name: "Pay now", exact: true });
-    const readPayEvents = await observePayControl(payButton).catch(() => {
+    const keyboard = await prepareKeyboardPay(page, payButton, destination.origin).catch(() => {
       throw new Blocked("sandbox_pay_control_observation_unavailable");
     });
     observation.beforeClick();
     try {
-      await payButton.click({ timeout: 15_000 });
-    } catch {
-      throw new Blocked("sandbox_checkout_control_unavailable");
+      const ready = await keyboard.activateOnce();
+      observation.record("keyboard_pay_target", ready);
+    } catch (error) {
+      if (error instanceof Blocked) throw error;
+      throw new Blocked("sandbox_keyboard_pay_activation_uncertain");
     } finally {
-      observation.record("pay_control_events", await readPayEvents());
+      observation.record("pay_control_events", await keyboard.finish());
     }
     observation.record("pay_click_completed");
-    stage("test_pay_button_clicked");
+    console.log(JSON.stringify({ layer: "polar_sandbox_checkout", status: "PASS", stage: "single_keyboard_activation_returned",
+      observed_at: new Date().toISOString() }));
     let previousObservation: string | undefined;
     let lastScreen = beforeSubmit;
     let lastCheckout = "unobserved";
     let lastOrder = "unobserved";
     const paid = await waitFor(async () => {
+      if (Date.now() - startedAt > 550_000) throw new Blocked("sandbox_checkout_observation_budget_exhausted");
       const [checkout, orders] = await Promise.all([
         provider.client.checkouts.get(transactionId),
         provider.client.orders.list({ organization_id: organizationId, checkout_id: transactionId, limit: 2 }),
@@ -255,7 +268,7 @@ await summarize("polar_sandbox_checkout_refund", async () => {
         previousObservation = serialized;
       }
       return order?.paid ? order : undefined;
-    }, 90_000, () => observation.timeoutReason(lastScreen, lastCheckout, lastOrder));
+    }, 240_000, () => observation.timeoutReason(lastScreen, lastCheckout, lastOrder));
     if (paid.checkout_id !== transactionId || paid.metadata.b2c_order_id !== providerCheckout.metadata.b2c_order_id ||
         paid.product_id !== providerCheckout.product_id || (paid.units ?? 1) !== 1 ||
         paid.currency.toUpperCase() !== "USD" || paid.subtotal_amount !== 899 || paid.discount_amount !== 0 ||
@@ -263,78 +276,137 @@ await summarize("polar_sandbox_checkout_refund", async () => {
       throw new Error("sandbox_order_contract_mismatch");
     }
     console.log(JSON.stringify({ layer: "polar_sandbox_checkout", status: "PASS", stage: "provider_order_paid",
+      provider_order_id: paid.id, checkout_id: transactionId, observed_at: new Date().toISOString(),
       principal_cents: paid.net_amount, tax_cents: paid.tax_amount, total_cents: paid.total_amount }));
-    const grantedStatus = await waitFor(async () => {
-      if (new URL(page.url()).origin !== origin) return undefined;
-      const card = await context.request.get(origin + "/api/b2c/me/card");
-      return card.status() === 202 || card.status() === 200 ? card.status() : undefined;
-    }, 90_000, "sandbox_signed_webhook_or_claim_not_confirmed");
-    const buyerSession = (await context.cookies(origin)).find((cookie) => cookie.name === cookieName)?.value;
-    if (!buyerSession) throw new Error("sandbox_buyer_session_cookie_missing");
-    stage(grantedStatus === 200 ? "same_browser_card_read" : "same_browser_card_pending", "PASS", grantedStatus);
-    if (ledger) await verifyLedger(ledger.db, orderId, transactionId, "paid");
-    let cardResult: "generated" | "fixture" | "pending" | "fixture_failed" =
-      grantedStatus === 200 ? "generated" : "pending";
-    if (ledger && grantedStatus === 202) {
-      // P3 generates cards. Seed only the card on this disposable database after real paid evidence.
-      try {
-        const [buyer] = await ledger.db.select({ roomId: rooms.id, ownerMemberId: members.id })
-          .from(rooms).innerJoin(members, eq(members.roomId, rooms.id))
-          .where(and(eq(rooms.orderId, orderId), eq(members.role, "buyer"))).limit(1);
-        if (!buyer) throw new Error("fixture_buyer_missing");
-        const payload = { text: "Synthetic P2 card for access testing." };
-        await ledger.db.insert(cards).values({ ...buyer, kind: "personal", revision: 0, payload });
-        const reply = await context.request.get(origin + "/api/b2c/me/card");
-        if (reply.status() !== 200 || (await reply.json()).payload?.text !== payload.text) {
-          throw new Error("fixture_card_not_returned");
-        }
-        cardResult = "fixture";
-        stage("same_browser_fixture_card_read", "PASS", 200);
-      } catch {
-        cardResult = "fixture_failed";
-        stage("same_browser_fixture_card_read", "FAIL");
-      }
-    }
-    if (cardResult === "fixture_failed" || cardResult === "pending") {
-      throw new Blocked("sandbox_card_read_requires_reconciliation_before_refund");
-    }
-    const unrelated = await browser.newContext({
-      httpCredentials: accessKey ? { username: "b2c", password: accessKey, origin } : undefined,
-    });
+    let buyerSession: string | undefined;
+    let recoveredSession: string | undefined;
+    let cardResult: "generated" | "fixture" | "not_verified" = "not_verified";
+    let accessFailure = false;
     try {
-      const reply = await unrelated.request.get(origin + "/api/b2c/me/card");
-      if (reply.status() !== 401 || reply.headers()["www-authenticate"] ||
-          (await reply.json()).error !== "unauthenticated") {
-        throw new Blocked("sandbox_unrelated_card_access_not_denied");
+      if (!ledger) throw new Blocked("sandbox_ledger_verification_required");
+      await waitFor(async () => verifyLedger(ledger.db, orderId, transactionId, "paid").then(() => true).catch(() => undefined),
+        80_000, "sandbox_signed_paid_webhook_not_observed");
+      const grantedStatus = await waitFor(async () => {
+        const hasSession = (await context.cookies(origin)).some((cookie) => cookie.name === cookieName);
+        if (!hasSession) {
+          await context.request.post(origin + "/api/b2c/orders/claim", {headers: {Origin: origin}, data: {orderId}});
+        }
+        const card = await context.request.get(origin + "/api/b2c/me/card");
+        return card.status() === 202 || card.status() === 200 ? card.status() : undefined;
+      }, 90_000, "sandbox_signed_webhook_or_claim_not_confirmed");
+      buyerSession = (await context.cookies(origin)).find((cookie) => cookie.name === cookieName)?.value;
+      if (!buyerSession) throw new Error("sandbox_buyer_session_cookie_missing");
+      stage(grantedStatus === 200 ? "same_browser_card_read" : "same_browser_card_pending", "PASS", grantedStatus);
+      if (grantedStatus === 200) cardResult = "generated";
+      if (ledger && grantedStatus === 202) {
+        // P3 generates cards. Seed only the card on this disposable database after real paid evidence.
+        try {
+          const [buyer] = await ledger.db.select({ roomId: rooms.id, ownerMemberId: members.id })
+            .from(rooms).innerJoin(members, eq(members.roomId, rooms.id))
+            .where(and(eq(rooms.orderId, orderId), eq(members.role, "buyer"))).limit(1);
+          if (!buyer) throw new Error("fixture_buyer_missing");
+          const payload = { text: "Synthetic P2 card for access testing." };
+          await ledger.db.insert(cards).values({ ...buyer, kind: "personal", revision: 0, payload });
+          const reply = await context.request.get(origin + "/api/b2c/me/card");
+          if (reply.status() !== 200 || (await reply.json()).payload?.text !== payload.text) {
+            throw new Error("fixture_card_not_returned");
+          }
+          cardResult = "fixture";
+          stage("same_browser_fixture_card_read", "PASS", 200);
+        } catch {
+          cardResult = "not_verified";
+          stage("same_browser_fixture_card_read", "FAIL");
+        }
       }
-      stage("unrelated_browser_card_access_denied", "PASS", 401);
-    } finally {
-      await unrelated.close();
+      if (cardResult === "not_verified") {
+        throw new Blocked("sandbox_card_read_requires_reconciliation_before_refund");
+      }
+      const unrelated = await browser.newContext({
+        httpCredentials: accessKey ? { username: "b2c", password: accessKey, origin } : undefined,
+      });
+      try {
+        const reply = await unrelated.request.get(origin + "/api/b2c/me/card");
+        if (reply.status() !== 401 || reply.headers()["www-authenticate"] ||
+            (await reply.json()).error !== "unauthenticated") {
+          throw new Blocked("sandbox_unrelated_card_access_not_denied");
+        }
+        stage("unrelated_browser_card_access_denied", "PASS", 401);
+      } finally {
+        await unrelated.close();
+      }
+      recovered = await browser.newContext({
+        httpCredentials: accessKey ? { username: "b2c", password: accessKey, origin } : undefined,
+      });
+      const recovery = createPayments(ledger.db, provider, tokenKey, origin);
+      // Scoped in-memory sink for this synthetic buyer. No email is transmitted.
+      await recovery.indexEmail(orderId);
+      const requested = await recovered.request.post(origin + "/api/b2c/recovery/request",
+        {headers: {Origin: origin}, data: {email}});
+      if (requested.status() !== 202) throw new Blocked("sandbox_recovery_request_not_accepted");
+      const [mail] = await ledger.db.select({payload: jobs.payload}).from(jobs).where(
+        and(eq(jobs.orderId, orderId), eq(jobs.kind, "recovery_mail"))).limit(1);
+      if (typeof mail?.payload?.id !== "string") throw new Blocked("sandbox_recovery_job_missing");
+      let recoveryValue: string | null = null;
+      await recovery.sendRecovery(orderId, mail.payload.id, async (message) => {
+        if (message.to === email) recoveryValue = new URLSearchParams(new URL(message.url).hash.slice(1)).get("token");
+      });
+      if (!recoveryValue) throw new Blocked("sandbox_recovery_link_unavailable");
+      const recoveredReply = await recovered.request.post(origin + "/api/b2c/recovery/claim",
+        {headers: {Origin: origin}, data: {token: recoveryValue}});
+      if (recoveredReply.status() !== 200 || (await recovered.request.get(origin + "/api/b2c/me/card")).status() !== 200) {
+        throw new Blocked("sandbox_recovered_card_access_not_verified");
+      }
+      recoveredSession = (await recovered.cookies(origin)).find((cookie) => cookie.name === cookieName)?.value;
+      if (!recoveredSession || recoveredSession === buyerSession) throw new Blocked("sandbox_recovered_session_not_separate");
+      stage("recovered_session_card_access", "PASS", 200);
+    } catch (error) {
+      accessFailure = true;
+      const reason = error instanceof Error && /^sandbox_[a-z_0-9]+$/.test(error.message) ? error.message : "unclassified";
+      console.log(JSON.stringify({layer: "polar_sandbox_checkout", status: "BLOCKED", stage: "paid_access_verification", reason}));
     }
     const existingRefunds = await provider.client.refunds.list({ order_id: paid.id, limit: 1 });
     if (existingRefunds.items.length !== 0) throw new Blocked("sandbox_order_already_has_refund");
     const refund = await refundClient.refunds.create({
       order_id: paid.id, amount: paid.net_amount, reason: "customer_request", revoke_benefits: true,
+    }).catch(() => {
+      stage("refund_response_unknown_read_only_recovery", "BLOCKED");
+      return null;
     });
-    await waitFor(async () => {
-      const { items } = await provider.client.refunds.list({ id: refund.id, order_id: paid.id, succeeded: true });
-      return items.some((item) => item.id === refund.id && item.status === "succeeded" &&
-        item.amount === paid.net_amount && item.tax_amount === paid.tax_amount) ? true : undefined;
-    }, 180_000, "sandbox_full_refund_not_confirmed");
-    console.log(JSON.stringify({ layer: "polar_sandbox_checkout", status: "PASS", stage: "full_refund_succeeded" }));
-    const revoked = await waitFor(async () => {
-      const reply = await context.request.get(origin + "/api/b2c/me/card");
-      const session = (await context.cookies(origin)).find((cookie) => cookie.name === cookieName)?.value;
-      if (session !== buyerSession) throw new Error("sandbox_buyer_session_changed");
+    const settled = await waitFor(async () => {
+      const { items } = await provider.client.refunds.list({ order_id: paid.id, limit: 2 });
+      if (items.length > 1) throw new Blocked("sandbox_multiple_refunds_require_reconciliation");
+      const item = items[0];
+      return item && (!refund || item.id === refund.id) && item.status === "succeeded" &&
+        item.amount === paid.net_amount && item.tax_amount === paid.tax_amount ? item : undefined;
+    }, 150_000, "sandbox_full_refund_not_confirmed");
+    const refundedOrder = await provider.client.orders.get(paid.id);
+    if (refundedOrder.id !== paid.id || refundedOrder.checkout_id !== transactionId ||
+        String(refundedOrder.status) !== "refunded" || refundedOrder.net_amount !== paid.net_amount ||
+        refundedOrder.tax_amount !== paid.tax_amount || refundedOrder.total_amount !== paid.total_amount) {
+      throw new Blocked("sandbox_provider_order_refund_state_unverified");
+    }
+    console.log(JSON.stringify({ layer: "polar_sandbox_checkout", status: "PASS", stage: "full_refund_succeeded", provider_order_id: paid.id, refund_id: settled.id,
+      principal_cents: settled.amount, tax_cents: settled.tax_amount, observed_at: new Date().toISOString() }));
+    if (ledger) await waitFor(async () => verifyLedger(ledger.db, orderId, transactionId, "refunded").then(() => true).catch(() => undefined),
+      65_000, "sandbox_signed_refund_webhook_not_observed");
+    const revokedStatus = async (candidate: BrowserContext, expected: string) => {
+      const reply = await candidate.request.get(origin + "/api/b2c/me/card");
+      const session = (await candidate.cookies(origin)).find((cookie) => cookie.name === cookieName)?.value;
+      if (session !== expected) throw new Error("sandbox_buyer_session_changed");
       if (reply.status() === 410) return 410;
       if (reply.status() === 401 && !reply.headers()["www-authenticate"] && (await reply.json()).error === "unauthenticated") {
         return 401;
       }
       return undefined;
-    }, 90_000, "sandbox_same_browser_access_not_revoked");
-    if (ledger) await verifyLedger(ledger.db, orderId, transactionId, "refunded");
-    stage("same_browser_access_revoked", "PASS", revoked);
-    return { checkout: "paid", refund: "succeeded", card_read: cardResult, same_browser_card_status: revoked };
+    };
+    const buyerDenied = buyerSession ? await revokedStatus(context, buyerSession) : undefined;
+    const recoveredDenied = recovered && recoveredSession ? await revokedStatus(recovered, recoveredSession) : undefined;
+    if (buyerDenied) stage("same_browser_access_revoked", "PASS", buyerDenied);
+    if (recoveredDenied) stage("recovered_browser_access_revoked", "PASS", recoveredDenied);
+    if (accessFailure || !buyerDenied || !recoveredDenied) {
+      throw new Blocked("sandbox_refunded_order_access_evidence_incomplete");
+    }
+    return { checkout: "paid", refund: "succeeded", card_read: cardResult, same_browser_card_status: buyerDenied };
   } finally {
     if (diagnostics) console.log(JSON.stringify({ layer: "polar_sandbox_checkout", stage: "browser_diagnostics",
       ...diagnostics.snapshot() }));
