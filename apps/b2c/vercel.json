@@ -9,6 +9,7 @@
     "api/b2c/**/*.ts": { "includeFiles": "{server,db}/*.mts" }
   },
   "routes": [
+    {"src": "/", "dest": "/api/b2c/landing", "continue": false},
     {"src": "/(checkout|recover|card|invite|pair)", "dest": "/api/b2c/$1", "continue": false},
     {"handle": "filesystem"}
   ]

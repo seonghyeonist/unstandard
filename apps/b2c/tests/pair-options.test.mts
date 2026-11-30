@@ -25,14 +25,24 @@ test("normalizes sets, selects only shared future choices and applies the stable
 
 test("UTC instants preserve local date and disambiguate a repeated DST hour", () => {
   const ny = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "America/New_York", dateStyle: "short", timeStyle: "short",
+    timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZoneName: "shortOffset",
   });
   const seoul = new Intl.DateTimeFormat("en-CA", {timeZone: "Asia/Seoul", dateStyle: "short", timeStyle: "short"});
   const first = new Date("2026-11-01T05:30:00Z");
   const second = new Date("2026-11-01T06:30:00Z");
-  assert.equal(ny.format(first), ny.format(second));
+  const part = (stamp: Date, field: string) => ny.formatToParts(stamp).find(({type}) => type === field)?.value;
+  assert.equal(part(first, "hour"), "01");
+  assert.equal(part(second, "hour"), "01");
+  assert.equal(part(first, "timeZoneName"), "GMT-4");
+  assert.equal(part(second, "timeZoneName"), "GMT-5");
+  const beforeSpring = new Date("2026-03-08T06:59:00Z");
+  const afterSpring = new Date("2026-03-08T07:00:00Z");
+  assert.equal(part(beforeSpring, "hour"), "01");
+  assert.equal(part(afterSpring, "hour"), "03");
   assert.notEqual(seoul.format(first), seoul.format(second));
   const midnight = new Date("2026-11-01T00:30:00Z");
-  assert.match(ny.format(midnight), /2026-10-31/);
+  assert.equal(part(midnight, "day"), "31");
+  assert.equal(part(midnight, "month"), "10");
   assert.match(seoul.format(midnight), /2026-11-01/);
 });

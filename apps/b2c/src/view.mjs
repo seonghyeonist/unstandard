@@ -5,8 +5,8 @@ import { copy } from "./copy.mjs";
 /** @typedef {Partial<import("./receipt.mjs").Scores>} Draft */
 /** @typedef {ReturnType<import("./receipt.mjs").rankReceipt>} Receipt */
 
-/** @param {Locale} locale @param {Draft} draft @param {Receipt | null} receipt @param {boolean} ready */
-export function renderPage(locale, draft, receipt, ready) {
+/** @param {Locale} locale @param {Draft} draft @param {Receipt | null} receipt @param {boolean} ready @param {boolean} checkoutAvailable */
+export function renderPage(locale, draft, receipt, ready, checkoutAvailable = false) {
   const t = copy[locale];
   return `
     <a class="skip" href="#main">${t.skip}</a>
@@ -46,7 +46,9 @@ export function renderPage(locale, draft, receipt, ready) {
             <p>${t.paidInfo}</p>
             <p>${t.absence}</p>
             <p class="muted">${t.access}</p>
-            <p class="closed">${t.closed}</p>
+            ${checkoutAvailable ?
+              `<p><a href="/checkout?lang=${locale}">${locale === "ko" ? "샌드박스 결제 페이지 열기" : "Open the Sandbox checkout page"}</a></p>` :
+              `<p class="closed">${t.closed}</p>`}
           </div>
         </div>
       </section>

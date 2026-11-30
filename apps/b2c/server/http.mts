@@ -13,10 +13,11 @@ import { servePair } from "./pair-page.mts";
 import { serveInvite } from "./invite-page.mts";
 import { servePersonalCard } from "./personal-card-page.mts";
 import { serveCheckout } from "./checkout.mts";
+import { landingPolicy, renderLanding } from "../src/landing.mjs";
+import { isAiGoal } from "./ai-jobs.mts";
 
 const root = new URL("../dist/", import.meta.url);
 const assets = new Map([
-  ["/", ["index.html", "text/html; charset=utf-8"]],
   ["/styles.css", ["styles.css", "text/css; charset=utf-8"]],
   ...["client", "copy", "receipt", "view"].map((name) =>
     ["/" + name + ".mjs", [name + ".mjs", "text/javascript; charset=utf-8"]] as [string, string[]]),
@@ -62,6 +63,7 @@ type AppOptions = {
   recordFunnel?: ReturnType<typeof createFunnelRecorder>;
   productRate?: (scope: ProductRateScope, request: HttpRequest) => Promise<number>;
   runCardJob?: (orderId: string) => Promise<void>;
+  ai?: {wake: () => void};
 };
 
 export function createAppHandler(repository: Repository, origin: string, options: AppOptions = {}) {
@@ -79,13 +81,19 @@ export function createAppHandler(repository: Repository, origin: string, options
       if (servePersonalCard(req, res, path) || serveInvite(req, res, path) || servePair(req, res, path)) return;
       if (options.payment && serveCheckout(req, res, page)) return;
       if (options.payment && await options.payment(req, res, path)) return;
+      if ((path === "/" || path === "/api/b2c/landing") && (req.method === "GET" || req.method === "HEAD")) {
+        const query = new URLSearchParams(req.url?.split("?", 2)[1]);
+        const locale = query.get("lang") === "ko" ? "ko" : "en";
+        if (req.method === "GET") await options.recordFunnel?.(query.get("sample") === "1" ? "sample_view" : "landing");
+        res.writeHead(200, {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
+          "Referrer-Policy": "no-referrer", "Content-Security-Policy": landingPolicy,
+          "X-Content-Type-Options": "nosniff"});
+        res.end(req.method === "HEAD" ? undefined : renderLanding(locale, Boolean(options.payment)));
+        return;
+      }
       const asset = options.serveStatic === false ? undefined : assets.get(path);
       if (asset && (req.method === "GET" || req.method === "HEAD")) {
         const [name, contentType] = asset;
-        if (path === "/" && req.method === "GET" && options.recordFunnel) {
-          const query = new URLSearchParams(req.url?.split("?")[1]);
-          await options.recordFunnel(query.get("sample") === "1" ? "sample_view" : "landing");
-        }
         const file = await readFile(new URL(name, root));
         res.writeHead(200, {"Content-Type": contentType, "X-Content-Type-Options": "nosniff"});
         res.end(req.method === "HEAD" ? undefined : file);
@@ -97,9 +105,12 @@ export function createAppHandler(repository: Repository, origin: string, options
       const cardInput = path === "/api/b2c/me/card/input";
       const invite = path === "/api/b2c/me/invite";
       const inviteClaim = path === "/api/b2c/invites/claim";
+      const ai = path === "/api/b2c/me/ai";
+      if (ai && !options.ai) return json(res, 404, {error: "not_found"});
       const pair = /^\/api\/b2c\/me\/pair(?:\/(start|submit|accept|withdraw|checkin))?$/.exec(path);
-      if (!match && !cardPath && !cardInput && !invite && !inviteClaim && !pair) return json(res, 404, {error: "not_found"});
-      const method = cardInput || invite || inviteClaim || pair?.[1] ? "POST" : match?.[2] ? "PATCH" : "GET";
+      if (!match && !cardPath && !cardInput && !invite && !inviteClaim && !pair && !ai) return json(res, 404, {error: "not_found"});
+      const method = cardInput || invite || inviteClaim || pair?.[1] || (ai && req.method === "POST") ?
+        "POST" : match?.[2] ? "PATCH" : "GET";
       const isWrite = method !== "GET";
       if (req.method !== method) {
         res.setHeader("Allow", method);
@@ -129,6 +140,22 @@ export function createAppHandler(repository: Repository, origin: string, options
         return json(res, 200, {state: "joined"});
       }
       if (!digest) return json(res, 401, {error: "unauthenticated"});
+
+      if (ai) {
+        if (!isWrite) {
+          const result = await repository.access(digest, {type: "ai_status"});
+          return json(res, result.status, result.body);
+        }
+        const body = await readJson(req, 512);
+        if (body.status !== 200) return json(res, body.status, {error: "invalid_input"});
+        const {consent, consentVersion, goal, ...other} = (body.value ?? {}) as Record<string, unknown>;
+        if (consent !== true || consentVersion !== "ai-v1" || !isAiGoal(goal) || Object.keys(other).length) {
+          return json(res, 422, {error: "invalid_input"});
+        }
+        const result = await repository.access(digest, {type: "ai_request", goal});
+        if ("aiQueued" in result) options.ai?.wake();
+        return json(res, result.status, result.body);
+      }
 
       if (pair) {
         let operation: PairOperation = {type: "pair_status"};

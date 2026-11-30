@@ -12,10 +12,10 @@ async function activeLease(tx: Transaction, jobId: string, attempt: number, cloc
   if (!order || order.state !== "paid" || !order.paidAt) return null;
   const [owner] = await tx.select({
     roomId: rooms.id, memberId: members.id, expiresAt: rooms.expiresAt, revokedAt: rooms.revokedAt,
-    memberRevokedAt: members.revokedAt,
+    memberRevokedAt: members.revokedAt, pairStoppedAt: rooms.pairStoppedAt,
   }).from(rooms).innerJoin(members, and(eq(members.roomId, rooms.id), eq(members.role, "buyer")))
     .where(eq(rooms.orderId, hint.orderId)).for("update");
-  if (!owner || owner.revokedAt || owner.memberRevokedAt) return null;
+  if (!owner || owner.revokedAt || owner.memberRevokedAt || owner.pairStoppedAt) return null;
   const [job] = await tx.select().from(jobs).where(eq(jobs.id, jobId)).for("update");
   if (!job || job.kind !== "ai_report" || job.attempts !== attempt || job.finishedAt || !job.leaseUntil ||
       typeof job.payload?.reportId !== "string" || !/^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(job.payload.reportId)) return null;

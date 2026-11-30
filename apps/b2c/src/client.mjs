@@ -18,7 +18,7 @@ function mount(root) {
   function render() {
     document.documentElement.lang = locale;
     document.title = copy[locale].title + " | unstandard";
-    root.innerHTML = renderPage(locale, draft, receipt, true);
+    root.innerHTML = renderPage(locale, draft, receipt, true, root.dataset.checkout === "available");
   }
 
   function readDraft() {

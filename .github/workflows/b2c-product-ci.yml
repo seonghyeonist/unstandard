@@ -47,6 +47,7 @@ jobs:
           B2C_DATABASE_URL: postgresql://b2c_runner:local-fixture-only@127.0.0.1:${{ job.services.pg.ports[5432] }}/unstandard_b2c
           B2C_MIGRATE_CONFIRM: local-b2c
           B2C_DB_FIXTURES: disposable-loopback
+          B2C_PG_TOOLS_CONTAINER: ${{ job.services.pg.id }}
         run: |
           npx playwright install --with-deps chromium
           B2C_BROWSER="$(node --input-type=module -e 'import { chromium } from "@playwright/test"; console.log(chromium.executablePath())')"

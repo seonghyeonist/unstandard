@@ -12,6 +12,7 @@ heading.textContent = t("Plan your next conversation", "다음 대화 정하기"
 document.querySelector("#pair-refresh").textContent = t("Refresh status", "상태 새로고침");
 const roles = {kept: t("Kept", "지킴"), adjust: t("Adjust", "조정"), skip: t("Skip", "건너뜀")};
 let pending = false;
+let refreshId = 0;
 
 function element(kind, text, target = content) {
   const node = document.createElement(kind);
@@ -72,7 +73,11 @@ function render(data) {
       element("p", t("Partner’s time: ", "상대 현지 시각: ") +
         formatter(data.agreement.partnerTimeZone).format(new Date(data.agreement.slot.startsAt)));
     }
-    button(t("Withdraw acceptance", "수락 철회"), () => post("withdraw", {revision}));
+    button(t("Withdraw and close the shared room", "수락 철회하고 공동 참여 종료"), () => {
+      if (window.confirm(t("Withdraw and close the shared room for both people?", "수락을 철회하고 양쪽의 공동 참여를 종료할까요?"))) {
+        void post("withdraw", {revision});
+      }
+    });
     const ci = data.checkin;
     if (ci.ready && !ci.own) {
       element("h2", t("72-hour check-in", "72시간 체크인"));
@@ -125,6 +130,35 @@ function render(data) {
       }
     }
   }
+  const bulk = element("details", "", form);
+  element("summary", t("Select every combination", "모든 조합 선택"), bulk);
+  function groupChoices(label, values) {
+    const field = element("fieldset", "", bulk);
+    element("legend", label, field);
+    return values.map(([value, text]) => {
+      const label = element("label", "", field);
+      const input = element("input", "", label);
+      input.type = "checkbox";
+      label.append(" " + text);
+      return {value, input};
+    });
+  }
+  const bulkSlots = groupChoices(t("Times", "시간"), available.map((slot) => [slot.id, time(slot.startsAt)]));
+  const bulkChannels = groupChoices(t("Channels", "방식"), ["text", "call"].map((method) => [method, channel(method)]));
+  const bulkLengths = groupChoices(t("Durations", "길이"), [5, 15, 30].map((duration) => [duration, minutes(duration)]));
+  button(t("Confirm all selected time, channel and duration combinations", "선택한 시간·방식·길이의 모든 조합이 가능해요"), () => {
+    const chosen = (options) => new Set(options.filter(({input}) => input.checked).map(({value}) => value));
+    const times = chosen(bulkSlots), channels = chosen(bulkChannels), durations = chosen(bulkLengths);
+    if (!times.size || !channels.size || !durations.size) {
+      status.textContent = t("Select at least one time, channel and duration.", "시간·방식·길이를 각각 하나 이상 선택해 주세요.");
+      return;
+    }
+    for (const {input, choice} of inputs) {
+      input.checked = times.has(choice.slotId) && channels.has(choice.channel) && durations.has(choice.minutes);
+    }
+    bulk.open = false;
+    status.textContent = t("Combinations selected. You can change individual choices before saving.", "모든 조합을 선택했어요. 저장 전에 개별 조합을 바꿀 수 있어요.");
+  }, bulk);
   const send = element("button", t("Save my choices", "내 선택 저장"), form);
   send.type = "submit";
   form.onsubmit = (event) => {
@@ -134,17 +168,21 @@ function render(data) {
 }
 
 async function refresh() {
+  const id = ++refreshId;
   content.replaceChildren();
   try {
     const response = await fetch(path, {cache: "no-store"});
-    if (response.ok) render(await response.json());
+    const data = response.ok ? await response.json() : null;
+    if (id !== refreshId) return;
+    if (data) render(data);
     else if (response.status === 410) status.textContent = t("Shared access has ended.", "공동 이용이 종료됐어요.");
     else status.textContent = t("Open this room from your purchase or invite browser.", "구매하거나 초대를 받은 브라우저에서 방을 열어 주세요.");
   } catch {
-    status.textContent = t("Could not connect. Try again.", "연결하지 못했어요. 다시 시도해 주세요.");
+    if (id === refreshId) status.textContent = t("Could not connect. Try again.", "연결하지 못했어요. 다시 시도해 주세요.");
   }
 }
 document.querySelector("#pair-refresh").onclick = refresh;
+window.addEventListener("pageshow", (event) => { if (event.persisted) void refresh(); });
 void refresh();
 `;
 

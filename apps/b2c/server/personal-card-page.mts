@@ -22,7 +22,7 @@ function translate() {
   });
 }
 
-function display(payload) {
+function display(payload, sharedClosed) {
   get("card-result").hidden = false;
   get("card-tone").value = payload.tone;
   for (const field of ["observation", "request", "concession"]) get(field).textContent = payload[field];
@@ -33,8 +33,8 @@ function display(payload) {
     new Intl.NumberFormat(payload.locale).format(payload.waitedMinutes);
   get("card-message").textContent = payload.wording[payload.tone];
   get("card-copy").hidden = payload.stopContact;
-  get("card-invite").hidden = payload.stopContact;
-  get("pair-link").hidden = payload.stopContact;
+  get("card-invite").hidden = payload.stopContact || sharedClosed;
+  get("pair-link").hidden = payload.stopContact || sharedClosed;
   get("pair-link").href = "/pair?lang=" + payload.locale;
   get("card-tone").onchange = (event) => { get("card-message").textContent = payload.wording[event.target.value]; };
   get("card-guidance").replaceChildren(...payload.guidance.map((line) => {
@@ -58,7 +58,7 @@ async function refresh() {
     if (res.status === 200 && current.payload?.templateVersion === 1) {
       lang.value = current.payload.locale;
       translate();
-      display(current.payload);
+      display(current.payload, current.sharedClosed === true);
       say("Your card is ready.", "카드가 준비됐어요.");
     } else if (res.status === 202 && current.state === "input_required") {
       form.hidden = false;

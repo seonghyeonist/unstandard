@@ -2,15 +2,17 @@ import { personalCardMaxAttempts } from "./personal-card-worker.mts";
 import { randomBytes } from "node:crypto";
 import { and, desc, eq, gt, isNull } from "drizzle-orm";
 import type { Database } from "../db/client.mts";
-import { cards, invites, jobs, members, orders, rooms, sessions } from "../db/schema.mts";
+import { cards, invites, jobs, members, orders, rooms, rounds, sessions } from "../db/schema.mts";
 import { digestToken, entitlementExpiresAt, issueSession } from "./session.mts";
 
 import type { FunnelEvent } from "./funnel.mts";
-import { accessPair, type PairOperation } from "./pair-repository.mts";
+import { accessPair, startPairRound, type PairOperation } from "./pair-repository.mts";
 import type { CardInput } from "./personal-card.mts";
+import { accessAi, type AiOperation } from "./ai-jobs.mts";
 
 type Operation =
   | PairOperation
+  | AiOperation
   | {type: "room"; roomId: string}
   | {type: "card"}
   | {type: "card_input"; input: CardInput}
@@ -41,6 +43,14 @@ export function createRepository(db: Database, clock = () => new Date()) {
     },
     async access(digest: string, operation: Operation) {
       return db.transaction(async (tx) => {
+        const lock = ["card", "room", "pair_status", "ai_status"].includes(operation.type) ? "share" : "update";
+        // Take the order lock first, as claim, refunds, workers and retention do.
+        const [scope] = await tx.select({orderId: rooms.orderId}).from(sessions)
+          .innerJoin(members, eq(sessions.memberId, members.id))
+          .innerJoin(rooms, eq(members.roomId, rooms.id))
+          .where(eq(sessions.digest, digest));
+        if (!scope) return {status: 401, body: {error: "unauthenticated"}};
+        await tx.select({id: orders.id}).from(orders).where(eq(orders.id, scope.orderId)).for(lock);
         const [owner] = await tx.select({
           roomId: rooms.id,
           orderId: orders.id,
@@ -61,8 +71,8 @@ export function createRepository(db: Database, clock = () => new Date()) {
           .innerJoin(members, eq(sessions.memberId, members.id))
           .innerJoin(rooms, eq(members.roomId, rooms.id))
           .innerJoin(orders, eq(rooms.orderId, orders.id))
-          .where(eq(sessions.digest, digest))
-          .for(["card", "room", "pair_status"].includes(operation.type) ? "share" : "update");
+          .where(and(eq(sessions.digest, digest), eq(orders.id, scope.orderId)))
+          .for(lock);
 
         const now = clock();
         if (!owner || owner.sessionRevokedAt || owner.sessionExpiresAt <= now || owner.memberRevokedAt) {
@@ -76,6 +86,10 @@ export function createRepository(db: Database, clock = () => new Date()) {
         }
         const expiresAt = entitlementExpiresAt(owner.paidAt, owner.roomExpiresAt);
         if (expiresAt <= now) return {status: 410, body: {error: "inactive_room"}};
+        if (operation.type === "ai_status" || operation.type === "ai_request") {
+          if (owner.role !== "buyer") return {status: 403, body: {error: "buyer_required"}};
+          return accessAi(tx, owner, operation, now, expiresAt);
+        }
         if (operation.type === "invite") {
           if (owner.pairStoppedAt) return {status: 410, body: {error: "pair_closed"}};
           if (owner.role !== "buyer") return {status: 403, body: {error: "buyer_required"}};
@@ -87,6 +101,11 @@ export function createRepository(db: Database, clock = () => new Date()) {
           const [partner] = await tx.select({id: members.id}).from(members)
             .where(and(eq(members.roomId, owner.roomId), eq(members.role, "partner")));
           if (partner) return {status: 409, body: {error: "already_joined"}};
+          const [round] = await tx.select({id: rounds.id}).from(rounds).where(eq(rounds.roomId, owner.roomId)).limit(1);
+          if (!round) {
+            const started = await startPairRound(tx, owner.roomId, 1, now, expiresAt);
+            if (started.status !== 201) return started;
+          }
           await tx.update(invites).set({revokedAt: now}).where(and(eq(invites.roomId, owner.roomId),
             isNull(invites.usedAt), isNull(invites.revokedAt)));
           const token = randomBytes(32).toString("base64url");
@@ -109,7 +128,8 @@ export function createRepository(db: Database, clock = () => new Date()) {
           const [card] = await tx.select({revision: cards.revision, payload: cards.payload}).from(cards)
             .where(and(eq(cards.roomId, owner.roomId), eq(cards.kind, "personal"), eq(cards.ownerMemberId, owner.memberId)))
             .orderBy(desc(cards.revision)).limit(1);
-          if (card) return {status: 200, body: card, funnel: {event: "solo_view" as const, key: owner.roomId}};
+          if (card) return {status: 200, body: {...card, ...(owner.pairStoppedAt ? {sharedClosed: true} : {})},
+            funnel: {event: "solo_view" as const, key: owner.roomId}};
           const [job] = owner.role === "buyer" ? await tx.select({attempts: jobs.attempts,
             leaseUntil: jobs.leaseUntil, finishedAt: jobs.finishedAt, payload: jobs.payload})
             .from(jobs).where(and(eq(jobs.orderId, owner.orderId), eq(jobs.kind, "personal_card"), eq(jobs.revision, 0))) : [];

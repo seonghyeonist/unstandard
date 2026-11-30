@@ -13,19 +13,23 @@ export type PairOperation =
 
 const stale = () => ({status: 409, body: {error: "stale_revision"}});
 
+export async function startPairRound(tx: Transaction, roomId: string, version: number, now: Date, expiresAt: Date) {
+  const slots = proposedSlots(now).filter((slot) => Date.parse(slot.endsAt) <= +expiresAt);
+  if (!slots.length) return {status: 409, body: {error: "no_slots_before_expiry"}};
+  const [created] = await tx.insert(rounds).values({roomId, version, slots,
+    deadline: new Date(Math.min(+expiresAt, +now + 72 * 3_600_000))}).returning({version: rounds.version});
+  return {status: 201, body: {revision: created.version}};
+}
+
 export async function accessPair(tx: Transaction, owner: {roomId: string; memberId: string; timeZone: string; pairStoppedAt: Date | null},
   operation: PairOperation, now: Date, expiresAt: Date) {
   if (owner.pairStoppedAt) return {status: 410, body: {error: "pair_closed"}};
-  const slots = () => proposedSlots(now).filter((slot) => Date.parse(slot.endsAt) <= +expiresAt);
   const [round] = await tx.select().from(rounds).where(eq(rounds.roomId, owner.roomId)).orderBy(desc(rounds.version)).limit(1);
   const version = round?.version ?? 0;
   if (operation.type !== "pair_status" && operation.revision !== version) return stale();
   const empty = {status: 200, body: {revision: 0, timeZone: owner.timeZone, slots: [], candidates: [], state: "no_round"}};
   if (operation.type === "pair_start" && !round) {
-    if (!slots().length) return {status: 409, body: {error: "no_slots_before_expiry"}};
-    const [created] = await tx.insert(rounds).values({roomId: owner.roomId, version: 1, slots: slots(),
-      deadline: new Date(Math.min(+expiresAt, +now + 72 * 3_600_000))}).returning();
-    return {status: 201, body: {revision: created.version}};
+    return startPairRound(tx, owner.roomId, 1, now, expiresAt);
   }
   if (!round) return operation.type === "pair_status" ? empty : stale();
 
@@ -64,17 +68,12 @@ export async function accessPair(tx: Transaction, owner: {roomId: string; member
   };
   if (operation.type === "pair_start") {
     if (state !== "new_round") return {status: 409, body: {error: "round_active"}};
-    if (!slots().length) return {status: 409, body: {error: "no_slots_before_expiry"}};
-    const [created] = await tx.insert(rounds).values({roomId: owner.roomId, version: version + 1, slots: slots(),
-      deadline: new Date(Math.min(+expiresAt, +now + 72 * 3_600_000))}).returning();
-    return {status: 201, body: {revision: created.version}};
+    return startPairRound(tx, owner.roomId, version + 1, now, expiresAt);
   }
   if (operation.type === "pair_checkin") {
     if (!agreement || (!ready && !operation.stopContact)) return {status: 409, body: {error: "checkin_unavailable"}};
     if (operation.stopContact) {
-      await tx.update(rooms).set({pairStoppedAt: now}).where(eq(rooms.id, owner.roomId));
-      await tx.delete(cards).where(and(eq(cards.roundId, round.id), eq(cards.kind, "shared")));
-      return {status: 200, body: {state: "closed"}};
+      return closeSharedRoom();
     }
     const [saved] = await tx.insert(checkins).values({...scope, memberId: owner.memberId, revision: version,
       response: operation.response, submittedAt: now}).onConflictDoNothing().returning();
@@ -84,7 +83,7 @@ export async function accessPair(tx: Transaction, owner: {roomId: string; member
   }
   if (operation.type === "pair_withdraw") {
     if (!agreement && !ownVote) return {status: 409, body: {error: "nothing_to_withdraw"}};
-    await tx.delete(cards).where(and(eq(cards.roundId, round.id), eq(cards.kind, "shared"), eq(cards.revision, version)));
+    if (agreement) return closeSharedRoom();
     await tx.delete(votes).where(eq(votes.roundId, round.id));
     return advance();
   }
@@ -111,4 +110,12 @@ export async function accessPair(tx: Transaction, owner: {roomId: string; member
   await tx.insert(cards).values({...scope, kind: "shared", revision: version,
     payload: {candidate, slot, agreedAt: now.toISOString()}}).onConflictDoNothing();
   return {status: 200, body: {state: "agreed"}};
+
+  async function closeSharedRoom() {
+    await tx.update(rooms).set({pairStoppedAt: now}).where(eq(rooms.id, owner.roomId));
+    await tx.delete(cards).where(and(eq(cards.roundId, scope.roundId), eq(cards.kind, "shared")));
+    await tx.delete(votes).where(eq(votes.roundId, scope.roundId));
+    await tx.delete(checkins).where(eq(checkins.roundId, scope.roundId));
+    return {status: 200, body: {state: "closed"}};
+  }
 }

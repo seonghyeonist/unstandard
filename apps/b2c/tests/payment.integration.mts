@@ -1,26 +1,36 @@
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { createServer } from "node:http";
 import { chromium, expect } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
-import { eq, sql } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import { connectDatabase, databaseTarget, type Database } from "../db/client.mts";
-import { aiReports, aiReservations, cards, funnelEvents, jobs, members, orders, paymentEvents, recoveryTokens, rooms, sessions } from "../db/schema.mts";
+import * as schema from "../db/schema.mts";
+import { aiReports, aiReservations, cards, checkins, funnelEvents, invites, jobs, members, orders, paymentEvents, recoveryTokens, rooms, sessions, submissions, votes } from "../db/schema.mts";
+import { drizzle } from "drizzle-orm/node-postgres";
+import pg from "pg";
 import { createAppHandler, createAppServer } from "../server/http.mts";
+import { createFetchAdapter } from "../server/fetch-adapter.mts";
 import { createPaymentHandler } from "../server/payment-http.mts";
 import { signFixture, sku, SyntheticPaymentProvider, type Adjustment, type PaymentEvent } from "../server/payment-provider.mts";
 import { createFunnelRecorder } from "../server/funnel.mts";
 import { createAiLeaseStore } from "../server/ai-lease-store.mts";
+import { createAiJobs } from "../server/ai-jobs.mts";
 import { aiModels, aiPrompt, aiSchema } from "../server/ai-contract.mts";
 import { syntheticAiProvider } from "../server/ai-provider.mts";
 import { processAiLease } from "../server/ai-worker.mts";
 import { productRate } from "../server/product-rate.mts";
 import { createRuntime } from "../server/runtime.mts";
-import { purgeExpiredRelationships } from "../server/relationship-retention.mts";
+import { initializeRelationshipDeletionLog, openRelationshipDeletionLog } from "../server/relationship-deletion-log.mts";
+import { purgeExpiredRelationships, replayRelationshipDeletions } from "../server/relationship-retention.mts";
+import { digestToken, issueSession } from "../server/session.mts";
 import { runPersonalCardJobs } from "../server/personal-card-worker.mts";
 import { generatePersonalCard } from "../server/personal-card.mts";
 import { runPaymentJobs } from "../server/payment-worker.mts";
@@ -49,7 +59,9 @@ function fixture(startTime = new Date("2026-11-20T00:00:00Z")) {
   const clock = () => now;
   const provider = new BrowserCheckoutFixture(secret, clock);
   const payment = createPayments(db, provider, "synthetic token key", "http://localhost", clock);
-  return { provider, payment, clock, advance: (minutes: number) => { now = new Date(+now + minutes * 60_000); } };
+  return {provider, payment, clock,
+    advance: (minutes: number) => { now = new Date(+now + minutes * 60_000); },
+    setTime: (time: number) => { now = new Date(time); }};
 }
 
 const servers = new Set<ReturnType<typeof createAppServer>>();
@@ -71,9 +83,10 @@ after(async () => {
   await pool.end();
 });
 
-async function app(f: ReturnType<typeof fixture>, payment = f.payment, fixedIp = false) {
+async function app(f: ReturnType<typeof fixture>, payment = f.payment, fixedIp = false, ai?: {wake: () => void}) {
   const origin = "http://localhost";
   const server = createAppServer(createRepository(db, f.clock), origin, {
+    ai,
     payment: createPaymentHandler(payment, origin,
       (req) => fixedIp ? "127.0.0.1" : req.headers["x-test-ip"]?.toString(),
       (orderId) => createFunnelRecorder(db, "synthetic")("checkout_open", orderId)),
@@ -539,8 +552,22 @@ test("expired relationship purge is idempotent and preserves the payment order a
   const [room] = await db.select().from(rooms).where(eq(rooms.orderId, orderId));
   f.advance(14 * 24 * 60);
   assert.equal((await api.call(card, undefined, {cookie})).status, 410);
-  assert.ok(await purgeExpiredRelationships(db, f.clock) > 0);
-  assert.equal(await purgeExpiredRelationships(db, f.clock), 0);
+  const folder = await mkdtemp(join(tmpdir(), "b2c-retention-"));
+  const ledger = join(folder, "deletions.sqlite");
+  try {
+    initializeRelationshipDeletionLog(ledger);
+    const deletionLog = openRelationshipDeletionLog(ledger);
+    try {
+      const result = await purgeExpiredRelationships(db, deletionLog, f.clock);
+      assert.ok(result.purgedRooms > 0);
+      assert.equal(result.remaining, false);
+      assert.deepEqual(await purgeExpiredRelationships(db, deletionLog, f.clock), {purgedRooms: 0, remaining: false});
+    } finally {
+      deletionLog.close();
+    }
+  } finally {
+    await rm(folder, {recursive: true, force: true});
+  }
   assert.equal((await api.call(card, undefined, {cookie})).status, 401);
   assert.equal((await db.select().from(cards).where(eq(cards.roomId, room.id))).length, 0);
   assert.equal((await db.select().from(orders).where(eq(orders.id, orderId)))[0].state, "paid");
@@ -559,7 +586,12 @@ test("Chromium 360px takes the free diagnosis through synthetic paid card, invit
     const address = server.address();
     assert.ok(address && typeof address === "object");
     const origin = `http://127.0.0.1:${address.port}`;
-    server.on("request", createAppHandler(createRepository(db, f.clock), origin, {recordFunnel: createFunnelRecorder(db, "synthetic")}));
+    const recordFunnel = createFunnelRecorder(db, "synthetic");
+    const browserPayment = createPayments(db, f.provider, "synthetic token key", origin, f.clock);
+    server.on("request", createAppHandler(createRepository(db, f.clock), origin, {
+      recordFunnel,
+      payment: createPaymentHandler(browserPayment, origin, undefined, (orderId) => recordFunnel("checkout_open", orderId)),
+    }));
     const browser = await chromium.launch({executablePath: process.env.B2C_BROWSER});
     try {
       const context = await browser.newContext({viewport: {width: 360, height: 800}, locale: "ko-KR",
@@ -569,6 +601,13 @@ test("Chromium 360px takes the free diagnosis through synthetic paid card, invit
       page.on("pageerror", (error) => errors.push(error.message));
       const writes: string[] = [];
       page.on("request", (request) => { if (request.method() !== "GET") writes.push(request.url()); });
+      const checkoutPage = "https://checkout.example.test/fixture";
+      await page.route(checkoutPage, (route) => route.fulfill({status: 200, body: "Synthetic checkout"}));
+      const hostedAdapter = createAppHandler(createRepository(db, f.clock), origin, {serveStatic: false, recordFunnel});
+      const landingRequest = await createFetchAdapter(hostedAdapter)(new Request(origin + "/api/b2c/landing?sample=1&lang=ko"));
+      assert.equal(landingRequest.status, 200);
+      assert.match(landingRequest.headers.get("content-security-policy") ?? "", /connect-src 'none'/);
+      assert.match(await landingRequest.text(), /<html lang="ko">/);
       await page.goto(origin);
       await expect(page.locator(".sample")).toBeVisible();
       await Promise.all([
@@ -582,6 +621,25 @@ test("Chromium 360px takes the free diagnosis through synthetic paid card, invit
       await page.locator("[data-action=receipt]").click();
       await expect(page.locator(".ranked li")).toHaveCount(2);
       assert.equal(writes.length, 0);
+      await page.getByRole("link", {name: "Open the Sandbox checkout page"}).click();
+      await page.waitForURL("**/checkout?lang=en");
+      const previousTransactions = new Set(f.provider.transactions.keys());
+      const orderCreated = page.waitForResponse((response) =>
+        new URL(response.url()).pathname === "/api/b2c/orders" && response.status() === 201);
+      await page.getByRole("button", {name: "Open Sandbox checkout"}).click();
+      await orderCreated;
+      await page.waitForURL(checkoutPage);
+      const newTransactions = [...f.provider.transactions].filter(([id]) => !previousTransactions.has(id));
+      assert.equal(newTransactions.length, 1);
+      const openedId = newTransactions[0][1].orderId;
+      assert.ok(openedId);
+      const [opened] = await db.select().from(orders).where(eq(orders.id, openedId));
+      assert.equal(opened.paidAt, null);
+      assert.equal(opened.state, "pending");
+      assert.deepEqual(writes.map((url) => new URL(url).pathname), ["/api/b2c/purchase-proof", "/api/b2c/orders"]);
+      const korean = await page.goto(origin + "/?sample=1&lang=ko");
+      assert.match(korean?.headers()["content-security-policy"] ?? "", /connect-src 'none'/);
+      await expect(page.getByRole("link", {name: "샌드박스 결제 페이지 열기"})).toBeVisible();
       const [name, value] = cookie.split("=");
       await context.addCookies([{name, value, url: "https://127.0.0.1/", secure: true, httpOnly: true}]);
       await page.goto(origin + "/card?lang=ko");
@@ -625,7 +683,16 @@ test("Chromium 360px takes the free diagnosis through synthetic paid card, invit
       await expect(guest.getByRole("heading", {name: "Plan your next conversation"})).toBeVisible();
 
       await page.getByRole("link", {name: "공동 방 열기"}).click();
-      await page.getByRole("button", {name: "새 라운드 시작"}).click();
+      await page.getByText("모든 조합 선택", {exact: true}).click();
+      await page.getByRole("group", {name: "시간", exact: true}).getByRole("checkbox").first().check();
+      await page.getByRole("group", {name: "방식"}).getByRole("checkbox", {name: "문자"}).check();
+      const lengthGroup = page.getByRole("group", {name: "길이"});
+      await lengthGroup.getByRole("checkbox", {name: "5분", exact: true}).check();
+      await lengthGroup.getByRole("checkbox", {name: "15분", exact: true}).check();
+      await page.getByRole("button", {name: "선택한 시간·방식·길이의 모든 조합이 가능해요"}).click();
+      await expect(page.getByRole("checkbox", {name: "문자 · 5분"}).first()).toBeChecked();
+      await expect(page.getByRole("checkbox", {name: "문자 · 15분"}).first()).toBeChecked();
+      await page.getByRole("checkbox", {name: "문자 · 15분"}).first().uncheck();
       await page.getByRole("checkbox", {name: "문자 · 5분"}).first().check();
       await page.getByRole("button", {name: "내 선택 저장"}).click();
       await expect(page.getByRole("status")).toContainText("내 선택을 저장했어요");
@@ -650,6 +717,21 @@ test("Chromium 360px takes the free diagnosis through synthetic paid card, invit
       if (process.env.B2C_PAIR_SCREENSHOT) {
         await guest.screenshot({path: process.env.B2C_PAIR_SCREENSHOT, fullPage: true});
       }
+      const outsider = await browser.newContext({viewport: {width: 360, height: 800}});
+      const outsiderPage = await outsider.newPage();
+      await outsiderPage.goto(origin + "/pair");
+      await expect(outsiderPage.getByRole("status")).toHaveText("Open this room from your purchase or invite browser.");
+      await expect(outsiderPage.getByRole("heading", {name: "Shared agreement"})).toHaveCount(0);
+      guest.once("dialog", (dialog) => dialog.accept());
+      await guest.getByRole("button", {name: "Withdraw and close the shared room"}).click();
+      await expect(guest.getByRole("status")).toHaveText("Shared access has ended.");
+      await page.reload();
+      await expect(page.getByRole("status")).toHaveText("공동 이용이 종료됐어요.");
+      await expect(page.getByRole("button", {name: "새 라운드 시작"})).toHaveCount(0);
+      await page.goto(origin + "/card?lang=ko");
+      await expect(page.getByRole("status")).toHaveText("카드가 준비됐어요.");
+      await expect(page.locator("#card-invite")).toBeHidden();
+      await expect(page.locator("#pair-link")).toBeHidden();
       const boundaryPurchase = await cardPurchase();
       assert.equal((await boundaryPurchase.api.call(card + "/input", {
         ...cardInput, locale: "en", event: "They asked me not to contact them.",
@@ -680,6 +762,14 @@ test("invite reissue, consent, concurrent claim and private two-person choices t
   const second = await api.call("/me/invite", {}, {cookie: buyer});
   assert.equal(second.status, 201);
   const tokenFor = (url: string) => new URLSearchParams(url.split("#")[1]).get("token");
+  const token = tokenFor(second.body.url);
+  assert.ok(token);
+  assert.equal(Buffer.from(token, "base64url").length, 32);
+  const [inviteRoom] = await db.select().from(rooms).where(eq(rooms.orderId, orderId));
+  const inviteRows = await db.select().from(invites).where(eq(invites.roomId, inviteRoom.id));
+  assert.equal(inviteRows.filter((row) => !row.usedAt && !row.revokedAt).length, 1);
+  assert.ok(inviteRows.some((row) => row.digest === digestToken(token)));
+  assert.equal(JSON.stringify(inviteRows).includes(token), false);
   const claim = {token: tokenFor(second.body.url), consent: true, locale: "en", timeZone: "America/New_York"};
   assert.equal((await api.call("/invites/claim", {...claim, token: tokenFor(first.body.url)})).status, 404);
   assert.equal((await api.call("/invites/claim", {...claim, consent: false})).status, 422);
@@ -688,6 +778,8 @@ test("invite reissue, consent, concurrent claim and private two-person choices t
   assert.deepEqual(claims.map((result) => result.status).sort(), [200, 404, 404, 404]);
   const partner = claims.find((result) => result.status === 200)?.cookie;
   assert.ok(partner);
+  assert.equal((await db.select().from(members).where(eq(members.roomId, inviteRoom.id))).length, 2);
+  assert.equal((await api.call("/invites/claim", claim)).status, 404);
   assert.equal((await api.call("/me/invite", {}, {cookie: buyer})).status, 409);
   assert.equal((await api.call("/me/invite", {}, {cookie: partner})).status, 403);
   assert.equal((await api.call(card, undefined, {cookie: partner})).status, 202);
@@ -695,8 +787,8 @@ test("invite reissue, consent, concurrent claim and private two-person choices t
   const path = "/me/pair";
   const view = (cookie: string) => api.call(path, undefined, {cookie});
   const post = (cookie: string, action: string, body: Record<string, unknown>) => api.call(path + "/" + action, body, {cookie});
-  assert.equal((await post(buyer, "start", {revision: 0})).status, 201);
   const revision = (await view(buyer)).body.revision;
+  assert.equal(revision, 1);
   const shared = [{slotId: "s1", channel: "call", minutes: 5}, {slotId: "s1", channel: "text", minutes: 15}];
   const privateChoice = {slotId: "s6", channel: "text", minutes: 30};
   assert.equal((await post(buyer, "submit", {revision, choices: [...shared, privateChoice]})).status, 200);
@@ -715,32 +807,262 @@ test("invite reissue, consent, concurrent claim and private two-person choices t
   assert.equal((await post(buyer, "accept", {revision: current, candidateId: "s1:call:5"})).status, 202);
   assert.equal((await post(partner, "accept", {revision: current, candidateId: "s1:text:15"})).status, 202);
   assert.equal((await view(buyer)).body.agreement, null);
-  assert.equal((await post(partner, "accept", {revision: current, candidateId: "s1:call:5"})).status, 200);
-  assert.equal((await view(buyer)).body.agreement.candidate.id, "s1:call:5");
   assert.equal((await post(partner, "withdraw", {revision: current})).status, 200);
+  assert.equal((await post(buyer, "accept", {revision: current, candidateId: "s1:call:5"})).status, 409);
   assert.equal((await view(buyer)).body.agreement, null);
   assert.equal((await api.call(card, undefined, {cookie: buyer})).status, 200);
   current = (await view(buyer)).body.revision;
-  const votes = await Promise.all([buyer, partner].map((key) => post(key, "accept", {
+  const accepts = await Promise.all([buyer, partner].map((key) => post(key, "accept", {
     revision: current, candidateId: "s1:call:5",
   })));
-  assert.deepEqual(votes.map((result) => result.status).sort(), [200, 202]);
+  assert.deepEqual(accepts.map((result) => result.status).sort(), [200, 202]);
+  const sharedCards = (await db.select().from(cards).where(eq(cards.roomId, inviteRoom.id))).filter((row) => row.kind === "shared");
+  assert.equal(sharedCards.length, 1);
+  const buyerView = (await view(buyer)).body;
+  assert.equal(buyerView.agreement.candidate.id, "s1:call:5");
+  assert.equal(buyerView.agreement.partnerTimeZone, claim.timeZone);
+  assert.equal(buyerView.checkin.own, null);
   assert.equal((await post(buyer, "checkin", {revision: current, response: "kept", stopContact: false})).status, 409);
-  f.advance(72 * 60);
+  const checkinStart = Date.parse(buyerView.checkin.opensAt);
+  assert.equal(checkinStart - Date.parse(buyerView.agreement.agreedAt), 72 * 3_600_000);
+  f.setTime(checkinStart - 1);
+  assert.equal((await view(buyer)).body.checkin.ready, false);
+  assert.equal((await post(buyer, "checkin", {revision: current, response: "kept", stopContact: false})).status, 409);
+  f.setTime(checkinStart);
   assert.equal((await post(buyer, "checkin", {revision: current, response: "kept", stopContact: false})).status, 200);
   partnerView = (await view(partner)).body;
   assert.equal(partnerView.checkin.own, null);
   assert.equal(partnerView.checkin.joint, null);
-  assert.equal((await post(partner, "checkin", {revision: current, response: "adjust", stopContact: false})).status, 200);
-  assert.deepEqual((await view(partner)).body.checkin.joint, {own: "adjust", partner: "kept"});
+  f.setTime(checkinStart + 1);
+  assert.equal((await post(partner, "checkin", {revision: current, response: "skip", stopContact: false})).status, 200);
+  assert.deepEqual((await view(partner)).body.checkin.joint, {own: "skip", partner: "kept"});
   assert.equal((await post(partner, "checkin", {revision: current, response: "skip", stopContact: true})).status, 200);
   assert.equal((await view(buyer)).status, 410);
+  assert.equal((await view(partner)).status, 410);
+  assert.equal((await post(buyer, "start", {revision: current})).status, 410);
+  const [owner] = await db.select().from(members).where(eq(members.roomId, inviteRoom.id));
+  const fresh = await db.transaction((tx) => issueSession(tx, owner.id, f.clock));
+  assert.equal((await view(fresh.split(";")[0])).status, 410);
   assert.equal((await api.call(card, undefined, {cookie: buyer})).status, 200);
   const other = await cardPurchase();
   assert.equal((await other.api.call(path, undefined, {cookie: other.cookie})).body.agreement, undefined);
   assert.equal((await db.select().from(rooms).where(eq(rooms.orderId, orderId))).length, 1);
+  console.info(JSON.stringify({p4_concurrent_claim_winners: claims.filter(({status}) => status === 200).length,
+    p4_simultaneous_accept_statuses: accepts.map(({status}) => status).sort(), p4_shared_cards: sharedCards.length}));
 });
 
+test("no overlap stays private and a new round fences stale acceptances", async () => {
+  const {f, api, cookie: buyer, orderId} = await cardPurchase(new Date("2026-03-08T04:30:00Z"));
+  assert.equal((await api.call(card + "/input", cardInput, {cookie: buyer})).status, 202);
+  await runPersonalCardJobs(db, f.clock, 1, undefined, orderId);
+  const invite = await api.call("/me/invite", {}, {cookie: buyer});
+  const token = new URLSearchParams(invite.body.url.split("#")[1]).get("token");
+  const claim = await api.call("/invites/claim", {token, consent: true, locale: "en", timeZone: "America/New_York"});
+  assert.ok(claim.cookie);
+  const pair = "/me/pair";
+  const view = (cookie: string) => api.call(pair, undefined, {cookie});
+  const post = (cookie: string, action: string, body: Record<string, unknown>) => api.call(pair + "/" + action, body, {cookie});
+  const call = {slotId: "s1", channel: "call", minutes: 15};
+  const text = {slotId: "s1", channel: "text", minutes: 15};
+  const mine = [call, {...text, minutes: 5}];
+  let current = (await view(buyer)).body;
+  assert.equal(current.timeZone, "Asia/Seoul");
+  assert.equal(current.slots.length, 6);
+  assert.equal(current.slots[0].startsAt, "2026-03-08T06:00:00.000Z");
+  assert.ok(current.slots.every(({endsAt}: {endsAt: string}) => Date.parse(endsAt) <= +f.clock() + 72 * 3_600_000));
+  const next = await post(buyer, "submit", {revision: current.revision, choices: mine});
+  assert.equal(next.status, 200);
+  assert.equal((await post(claim.cookie, "submit", {revision: next.body.revision, choices: [text]})).status, 200);
+  for (const [cookie, own] of [[buyer, mine], [claim.cookie, [text]]] as const) {
+    current = (await view(cookie)).body;
+    assert.equal(current.state, "new_round");
+    assert.deepEqual(current.candidates, []);
+    assert.deepEqual(current.ownChoices, own);
+    assert.equal(current.agreement, null);
+    assert.equal(Object.hasOwn(current, "otherChoices"), false);
+  }
+  const oldRevision = current.revision;
+  const [started, accepted] = await Promise.all([
+    post(buyer, "start", {revision: oldRevision}),
+    post(claim.cookie, "accept", {revision: oldRevision, candidateId: "s1:call:15"}),
+  ]);
+  assert.equal(started.status, 201);
+  assert.ok([409, 422].includes(accepted.status));
+  assert.equal((await post(claim.cookie, "accept", {revision: oldRevision, candidateId: "s1:call:15"})).status, 409);
+  current = (await view(claim.cookie)).body;
+  assert.equal(current.state, "submit");
+  assert.equal(current.timeZone, "America/New_York");
+  assert.equal((await post(buyer, "submit", {revision: current.revision, choices: mine})).status, 200);
+  current = (await view(claim.cookie)).body;
+  assert.equal((await post(claim.cookie, "submit", {revision: current.revision, choices: [call]})).status, 200);
+  assert.deepEqual((await view(buyer)).body.candidates, [{...call, id: "s1:call:15"}]);
+  const [room] = await db.select().from(rooms).where(eq(rooms.orderId, orderId));
+  assert.equal((await db.select().from(votes).where(eq(votes.roomId, room.id))).length, 0);
+});
+
+test("unpaid input never persists and the paid boundary blocks reads and writes before purge", async () => {
+  const f = fixture();
+  const api = await app(f);
+  const unpaid = await api.order();
+  for (const offset of [3_600_000 - 1, 3_600_000, 3_600_000 + 1]) {
+    f.setTime(Date.parse("2026-11-20T00:00:00Z") + offset);
+    assert.equal((await api.call(card + "/input", cardInput, {cookie: unpaid.proof})).status, 401);
+    assert.equal((await db.select().from(rooms).where(eq(rooms.orderId, unpaid.orderId))).length, 0);
+    assert.equal((await db.select().from(jobs).where(eq(jobs.orderId, unpaid.orderId))).length, 0);
+  }
+  const paid = await cardPurchase();
+  assert.equal((await paid.api.call(card + "/input", cardInput, {cookie: paid.cookie})).status, 202);
+  await runPersonalCardJobs(db, paid.f.clock, 1, undefined, paid.orderId);
+  const boundary = +paid.f.clock() + 14 * 86_400_000;
+  paid.f.setTime(boundary - 1);
+  assert.equal((await paid.api.call(card, undefined, {cookie: paid.cookie})).status, 200);
+  paid.f.setTime(boundary);
+  assert.equal((await paid.api.call(card, undefined, {cookie: paid.cookie})).status, 410);
+  assert.equal((await paid.api.call(card + "/input", cardInput, {cookie: paid.cookie})).status, 410);
+  assert.equal((await paid.api.call("/me/pair/start", {revision: 0}, {cookie: paid.cookie})).status, 410);
+  paid.f.setTime(boundary + 1);
+  assert.equal((await paid.api.call(card, undefined, {cookie: paid.cookie})).status, 410);
+  assert.equal((await db.select().from(rooms).where(eq(rooms.orderId, paid.orderId))).length, 1);
+});
+
+function pgTool(tool: "pg_dump" | "pg_restore", args: string[], input?: Buffer, database?: string) {
+  const target = new URL(databaseTarget().value);
+  if (database) target.pathname = "/" + database;
+  const container = process.env.B2C_PG_TOOLS_CONTAINER;
+  const clientBin = process.env.B2C_PG_CLIENT_BIN;
+  let command = clientBin ? join(clientBin, tool) : tool;
+  if (container) {
+    target.port = "5432";
+    args = ["exec", "-i", container, tool, "--dbname=" + target.href, ...args];
+    command = "docker";
+  } else {
+    args = ["--dbname=" + target.href, ...args];
+  }
+  const result = spawnSync(command, args, {input, maxBuffer: 8 * 1024 * 1024});
+  assert.equal(result.status, 0, result.error?.message ?? result.stderr.toString());
+  return result.stdout;
+}
+
+test("daily purge drains batches, reports locked rooms, and reapplies the independent log after a PG17 restore",
+  {skip: !process.env.B2C_PG_CLIENT_BIN && !process.env.B2C_PG_TOOLS_CONTAINER}, async () => {
+    const folder = await mkdtemp(join(tmpdir(), "b2c-restore-"));
+    const ledger = join(folder, "deletions.sqlite");
+    const env = {...process.env, B2C_PURGE_CONFIRM: "disposable-loopback", B2C_RELATIONSHIP_DELETION_LOG: ledger};
+    async function cli(command: string) {
+      const child = spawn(process.execPath, ["scripts/purge-relationships.mts", command], {env, stdio: ["ignore", "pipe", "pipe"]});
+      let output = "", error = "";
+      child.stdout.setEncoding("utf8").on("data", (data: string) => { output += data; });
+      child.stderr.setEncoding("utf8").on("data", (data: string) => { error += data; });
+      const [status] = await once(child, "close");
+      return {status, body: output ? JSON.parse(output) : null, error};
+    }
+    const date = Date.now();
+    const old = new Date(date - 15 * 86_400_000);
+    const paid = await cardPurchase(old);
+    const {f, api, cookie, orderId} = paid;
+    assert.equal((await api.call(card + "/input", cardInput, {cookie})).status, 202);
+    await runPersonalCardJobs(db, f.clock, 1, undefined, orderId);
+    const invite = await api.call("/me/invite", {}, {cookie});
+    assert.equal(invite.status, 201);
+    const token = new URLSearchParams(invite.body.url.split("#")[1]).get("token");
+    const claim = await api.call("/invites/claim", {token, consent: true, locale: "en", timeZone: "America/New_York"});
+    assert.ok(claim.cookie);
+    const pair = "/me/pair";
+    const view = async (key: string) => (await api.call(pair, undefined, {cookie: key})).body;
+    const post = (key: string, action: string, revision: number, body = {}) =>
+      api.call(pair + "/" + action, {revision, ...body}, {cookie: key});
+    assert.equal((await view(cookie)).revision, 1);
+    const choices = [{slotId: "s1", channel: "text", minutes: 5}];
+    for (const key of [cookie, claim.cookie]) {
+      assert.equal((await post(key, "submit", (await view(key)).revision, {choices})).status, 200);
+    }
+    const revision = (await view(cookie)).revision;
+    assert.equal((await post(cookie, "accept", revision, {candidateId: "s1:text:5"})).status, 202);
+    assert.equal((await post(claim.cookie, "accept", revision, {candidateId: "s1:text:5"})).status, 200);
+    f.advance(72 * 60);
+    assert.equal((await post(cookie, "checkin", revision, {response: "kept", stopContact: false})).status, 200);
+    const [room] = await db.select().from(rooms).where(eq(rooms.orderId, orderId));
+    await db.insert(jobs).values({kind: "ai_report", orderId, payload: {fixture: "relationship-input"}});
+    const expired = await db.insert(orders).values(Array.from({length: 103}, () => ({
+      requestKey: randomUUID(), sku, usdCents: 899, priceId: "fixture", providerTx: randomUUID(),
+      paidAt: old, state: "paid" as const,
+    }))).returning({id: orders.id});
+    const future = await cardPurchase(new Date(date));
+    const expiredIds = [orderId, ...expired.map(({id}) => id)];
+    await db.insert(rooms).values(expired.map(({id}) => ({orderId: id, expiresAt: new Date(date - 86_400_000)})));
+    const dbName = "b2c_restore_" + randomUUID().replaceAll("-", "");
+    let restorePool: pg.Pool | undefined;
+    let created = false;
+    try {
+      assert.equal((await cli("replay")).status, 1);
+      assert.equal((await cli("initialize")).status, 0);
+      const dump = pgTool("pg_dump", ["--format=custom", "--schema=b2c"]);
+      assert.equal(dump.subarray(0, 5).toString(), "PGDMP");
+
+      const log = openRelationshipDeletionLog(ledger);
+      try {
+        await assert.rejects(purgeExpiredRelationships(db, {record(ids) {
+          log.record(ids);
+          throw new Error("fixture interruption after the independent commit");
+        }}), /fixture interruption/);
+        assert.equal((await db.select().from(rooms).where(inArray(rooms.orderId, expiredIds))).length, 104);
+        assert.ok(log.list("", 1).length);
+      } finally {
+        log.close();
+      }
+
+      const lock = await pool.connect();
+      try {
+        await lock.query("begin");
+        await lock.query("select id from b2c.orders where id = $1 for update", [orderId]);
+        const batch = await cli("purge");
+        assert.equal(batch.status, 75, batch.error);
+        assert.ok(batch.body.purgedRooms >= 103);
+        assert.equal(batch.body.remaining, true);
+        assert.deepEqual((await cli("purge")).body, {purgedRooms: 0, remaining: true});
+      } finally {
+        await lock.query("rollback");
+        lock.release();
+      }
+      const drained = await Promise.all([cli("purge"), cli("purge")]);
+      assert.equal(drained.reduce((sum, result) => sum + result.body.purgedRooms, 0), 1);
+      assert.ok(drained.every(({status}) => status === 0 || status === 75));
+      assert.deepEqual((await cli("purge")).body, {purgedRooms: 0, remaining: false});
+      assert.equal((await db.select().from(rooms).where(inArray(rooms.orderId, expiredIds))).length, 0);
+
+      await pool.query(`create database "${dbName}"`);
+      created = true;
+      pgTool("pg_restore", ["--exit-on-error", "--no-owner", "--no-privileges"], dump, dbName);
+      const restoreUrl = new URL(databaseTarget().value);
+      restoreUrl.pathname = "/" + dbName;
+      restorePool = new pg.Pool({connectionString: restoreUrl.href});
+      const restored = drizzle(restorePool, {schema});
+      assert.equal((await restored.select().from(rooms).where(inArray(rooms.orderId, expiredIds))).length, 104);
+      assert.equal((await restored.select().from(cards).where(eq(cards.roomId, room.id))).length, 2);
+      const replayLog = openRelationshipDeletionLog(ledger, true);
+      try {
+        assert.ok((await replayRelationshipDeletions(restored, replayLog)).purgedRooms >= 104);
+        assert.deepEqual(await replayRelationshipDeletions(restored, replayLog), {purgedRooms: 0});
+        assert.ok(expiredIds.every((id) => replayLog.list("", 1000).includes(id)));
+      } finally {
+        replayLog.close();
+      }
+      assert.equal((await restored.select().from(rooms).where(inArray(rooms.orderId, expiredIds))).length, 0);
+      assert.equal((await restored.select().from(rooms).where(eq(rooms.orderId, future.orderId))).length, 1);
+      assert.equal((await restored.select().from(orders).where(eq(orders.id, orderId)))[0].usdCents, 899);
+      assert.equal((await restored.select().from(paymentEvents).where(eq(paymentEvents.orderId, orderId))).length, 1);
+      for (const table of [members, cards, invites, submissions, votes, checkins, aiReports]) {
+        assert.equal((await restored.select().from(table).where(eq(table.roomId, room.id))).length, 0);
+      }
+      assert.ok((await restored.select().from(jobs).where(eq(jobs.orderId, orderId))).every(({payload}) => payload === null));
+      console.info(JSON.stringify({p5_expired_rooms: expiredIds.length, p5_locked_retry: true, p5_restored_residual: 0,
+        p5_replay_again: 0, p5_valid_controls: 1}));
+    } finally {
+      await restorePool?.end();
+      if (created) await pool.query(`drop database "${dbName}"`);
+      await rm(folder, {recursive: true, force: true});
+    }
+  });
 
 test("product throttling is persistent, scope-separated and clock bounded", async () => {
   const f = fixture();
@@ -754,6 +1076,81 @@ test("product throttling is persistent, scope-separated and clock bounded", asyn
   assert.equal(await consume("invite-claim", "127.0.0.74"), 200);
   assert.throws(() => createRuntime({NODE_ENV: "production", B2C_ORIGIN: "https://b2c.example.test",
     B2C_PAYMENT_MODE: "synthetic"}), /sandbox_payment_mode_required/);
+});
+
+test("AI HTTP is off by default and the isolated dispatch checks consent, idempotency, budget and refund", async () => {
+  const aiFixtureDate = new Date("2026-10-20T00:00:00Z");
+  const purchase = await cardPurchase(aiFixtureDate);
+  const {f, cookie, orderId, transactionId} = purchase;
+  const route = "/me/ai";
+  const request = {consent: true, consentVersion: "ai-v1", goal: "schedule"};
+  assert.equal((await purchase.api.call(route, request, {cookie})).status, 404);
+  assert.equal((await purchase.api.call(route, undefined, {cookie})).status, 404);
+  assert.equal((await db.select().from(aiReports).where(eq(aiReports.orderId, orderId))).length, 0);
+  assert.equal((await purchase.api.call(card + "/input", cardInput, {cookie})).status, 202);
+  await runPersonalCardJobs(db, f.clock, 1, undefined, orderId);
+  let woke = 0;
+  const api = await app(f, f.payment, false, {wake: () => { woke++; }});
+  assert.equal((await api.call(route, request)).status, 401);
+  assert.equal((await api.call(route, request, {cookie, origin: "https://other.example"})).status, 403);
+  assert.equal((await api.call(route, {...request, consent: false}, {cookie})).status, 422);
+  assert.equal((await api.call(route, {...request, consentVersion: "other"}, {cookie})).status, 422);
+  assert.equal((await api.call(route, {...request, narrative: cardInput.event}, {cookie})).status, 422);
+  const ownInvite = await api.call("/me/invite", {}, {cookie});
+  const token = new URLSearchParams(ownInvite.body.url.split("#")[1]).get("token");
+  const partner = await api.call("/invites/claim", {token, consent: true, locale: "en", timeZone: "America/New_York"});
+  assert.ok(partner.cookie);
+  assert.equal((await api.call(route, request, {cookie: partner.cookie})).status, 403);
+  const duplicates = await Promise.all([1, 2, 3].map(() => api.call(route, request, {cookie})));
+  assert.deepEqual(duplicates.map(({body}) => body.state).sort(), ["existing", "existing", "pending"]);
+  assert.equal(woke, 1);
+  assert.equal((await api.call(route, {...request, goal: "give_space"}, {cookie})).status, 409);
+  assert.equal((await api.call(route, undefined, {cookie})).status, 202);
+  const [queued] = (await db.select().from(jobs).where(eq(jobs.orderId, orderId))).filter(({kind}) => kind === "ai_report");
+  const noBudgetProvider = {...syntheticAiProvider, async infer() { assert.fail("AI called with a zero budget"); }};
+  await createAiJobs(db, {provider: noBudgetProvider, monthlyCents: 0, requestCapCents: 1}, f.clock).sweep();
+  assert.deepEqual((await api.call(route, undefined, {cookie})).body, {state: "unavailable"});
+  assert.equal((await db.select().from(jobs).where(eq(jobs.id, queued.id)))[0].payload, null);
+
+  const paid = await cardPurchase(aiFixtureDate);
+  const ai = await app(paid.f, paid.f.payment, false, {wake() {}});
+  assert.equal((await ai.call(card + "/input", {...cardInput, locale: "en"}, {cookie: paid.cookie})).status, 202);
+  await runPersonalCardJobs(db, paid.f.clock, 1, undefined, paid.orderId);
+  assert.equal((await ai.call(route, request, {cookie: paid.cookie})).status, 202);
+  let calls = 0;
+  const temporaryFailure = {...syntheticAiProvider, infer(input: Parameters<typeof syntheticAiProvider.infer>[0], signal: AbortSignal) {
+    calls++;
+    assert.equal(JSON.stringify(input).includes(cardInput.event), false);
+    if (calls === 1) return new Promise((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), {once: true});
+    });
+    return syntheticAiProvider.infer(input, signal);
+  }};
+  const dispatcher = createAiJobs(db, {provider: temporaryFailure, monthlyCents: 20, requestCapCents: 1, timeoutMs: 25}, paid.f.clock);
+  await Promise.all([dispatcher.sweep(), dispatcher.sweep()]);
+  assert.equal(calls, 1);
+  assert.equal((await ai.call(route, undefined, {cookie: paid.cookie})).status, 202);
+  paid.f.setTime(+paid.f.clock() + 30_000);
+  await dispatcher.sweep();
+  const ready = await ai.call(route, undefined, {cookie: paid.cookie});
+  assert.equal(ready.body.state, "ready");
+  assert.equal(ready.body.report.locale, "en");
+  assert.equal((await ai.call(route, undefined, {cookie})).body.state, "unavailable");
+
+  const during = await cardPurchase(aiFixtureDate);
+  const race = await app(during.f, during.f.payment, false, {wake() {}});
+  assert.equal((await race.call(card + "/input", cardInput, {cookie: during.cookie})).status, 202);
+  await runPersonalCardJobs(db, during.f.clock, 1, undefined, during.orderId);
+  assert.equal((await race.call(route, request, {cookie: during.cookie})).status, 202);
+  const revoke = {...syntheticAiProvider, async infer(...args: Parameters<typeof syntheticAiProvider.infer>) {
+    assert.equal((await during.api.postEvent(adjustment(during.f, during.transactionId))).status, 200);
+    return syntheticAiProvider.infer(...args);
+  }};
+  await createAiJobs(db, {provider: revoke, monthlyCents: 20, requestCapCents: 1}, during.f.clock).sweep();
+  assert.equal((await race.call(route, undefined, {cookie: during.cookie})).status, 410);
+  assert.equal((await db.select().from(aiReports).where(eq(aiReports.orderId, during.orderId)))[0].output, null);
+  assert.equal((await db.select().from(orders).where(eq(orders.id, orderId)))[0].state, "paid");
+  assert.equal((await f.provider.getTransaction(transactionId)).status, "completed");
 });
 
 test("AI reservations use the paid buyer and a shared monthly ceiling, then recheck after refund", async () => {
