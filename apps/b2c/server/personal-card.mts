@@ -39,7 +39,7 @@ export function parseCardInput(input: unknown): CardInput | null {
     waitedMinutes, tone, locale, timeZone, stopContact};
 }
 
-const boundary = /\b(?:no[ -]contact|(?:do not|don't|don’t|stop) (?:contact(?:ing)?|text(?:ing)?|call(?:ing)?|messag(?:e|ing))|leave me alone|blocked me|(?:won't|won’t|refused to) (?:reply|respond|talk))\b|연락\s*(?:하지\s*말|그만|중단|거부|하지\s*않)|답(?:장|변)\s*(?:거부|안\s*하|하지\s*않)|차단했|대화\s*(?:거부|하고\s*싶지)/iu;
+const boundary = /\b(?:no[ -]contact|(?:do not|don't|don’t|stop) (?:contact(?:ing)?|text(?:ing)?|call(?:ing)?|messag(?:e|ing))|leave me alone|blocked me|asked me not to (?:contact|call|text|message)|(?:doesn’t|doesn't|does not) want (?:me to contact|to (?:talk|hear from me))|(?:won't|won’t|refused to) (?:reply|respond|talk))\b|연락\s*(?:은\s*)?(?:하지\s*말|그만|중단|거부|하지\s*않)|연락\s*을?\s*원하지\s*않|답(?:장|변)\s*(?:거부|안\s*하|하지\s*않)|차단했|대화\s*(?:거부|하고\s*싶지)/iu;
 
 export function generatePersonalCard(input: CardInput, referenceTime: Date) {
   const {locale, timeZone, event, request, concession, tone, waitHours, waitedMinutes} = input;

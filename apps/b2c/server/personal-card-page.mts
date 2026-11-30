@@ -12,6 +12,7 @@ const t = (en, ko) => lang.value === "ko" ? ko : en;
 const say = (en, ko) => { status.textContent = t(en, ko); };
 let current;
 let timer;
+let waitingSince;
 let writing = false;
 
 function translate() {
@@ -51,7 +52,9 @@ async function refresh() {
   get("invite-link").hidden = true;
   try {
     const res = await fetch("/api/b2c/me/card", {cache: "no-store"});
+    if (res.status >= 500 && waitingSince !== undefined) throw new Error("temporary");
     current = await res.json();
+    if (res.status !== 202 || current.state !== "pending") waitingSince = undefined;
     if (res.status === 200 && current.payload?.templateVersion === 1) {
       lang.value = current.payload.locale;
       translate();
@@ -61,8 +64,14 @@ async function refresh() {
       form.hidden = false;
       say("Your answers are private.", "입력한 내용은 나만 볼 수 있어요.");
     } else if (res.status === 202 && current.state === "pending") {
-      say("Preparing your card…", "카드를 준비하고 있어요…");
-      timer = setTimeout(refresh, 2500);
+      waitingSince ??= Date.now();
+      const delayed = Date.now() - waitingSince >= 15_000;
+      if (delayed) {
+        say("This is taking a little longer. We’ll keep checking automatically.", "카드 생성에 시간이 조금 더 걸리고 있어요. 자동으로 계속 확인할게요.");
+      } else {
+        say("Preparing your card…", "카드를 준비하고 있어요…");
+      }
+      timer = setTimeout(refresh, delayed ? 5000 : 2500);
     } else if (res.status === 410) {
       say("This purchase is no longer active.", "이 구매의 이용 기간이 끝났거나 접근이 철회됐어요.");
     } else if (res.status === 401) {
@@ -73,7 +82,12 @@ async function refresh() {
       say("Could not load the card. Try again.", "카드를 불러오지 못했어요. 다시 확인해 주세요.");
     }
   } catch {
-    say("Could not connect. Try again.", "연결하지 못했어요. 다시 확인해 주세요.");
+    if (waitingSince !== undefined) {
+      say("Connection interrupted. We’ll check again automatically.", "연결이 끊겼어요. 잠시 후 자동으로 다시 확인할게요.");
+      timer = setTimeout(refresh, 5000);
+    } else {
+      say("Could not connect. Try again.", "연결하지 못했어요. 다시 확인해 주세요.");
+    }
   }
 }
 

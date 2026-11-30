@@ -7,10 +7,10 @@ import { createAppHandler } from "./http.mts";
 import { loadPaymentConfig } from "./payment-config.mts";
 import { createPaymentHandler } from "./payment-http.mts";
 import { createPayments } from "./payments.mts";
-import { runPersonalCardJobs } from "./personal-card-worker.mts";
+import { nextPersonalCardAttempt, runPersonalCardJobs } from "./personal-card-worker.mts";
 import { createRepository } from "./repository.mts";
 
-export function createRuntime(env: NodeJS.ProcessEnv, platformIp?: (req: HttpRequest) => string | undefined) {
+export function createRuntime(env: NodeJS.ProcessEnv, platformIp?: (req: HttpRequest) => string | undefined, afterCardJob?: () => void) {
   const origin = env.B2C_ORIGIN;
   if (!origin) throw new Error("B2C_ORIGIN is required");
   const settings = env.B2C_PAYMENT_MODE ? loadPaymentConfig(env, !platformIp) : null;
@@ -23,8 +23,11 @@ export function createRuntime(env: NodeJS.ProcessEnv, platformIp?: (req: HttpReq
     serveStatic: !platformIp,
     productRate: (scope, request) => rate(scope, platformIp ? platformIp(request) : request.socket.remoteAddress),
     recordFunnel,
-    runCardJob: (orderId) => runPersonalCardJobs(db, undefined, 1, undefined, orderId),
+    runCardJob: (orderId) => runPersonalCardJobs(db, undefined, 1, undefined, orderId).finally(() => afterCardJob?.()),
     payment: payment ? createPaymentHandler(payment, origin, platformIp, (orderId) => recordFunnel("checkout_open", orderId)) : undefined,
   });
-  return { pool, handler, runCardJobs: () => runPersonalCardJobs(db) };
+  return { pool, handler, async sweepCardJobs() {
+    await runPersonalCardJobs(db);
+    return nextPersonalCardAttempt(db);
+  } };
 }

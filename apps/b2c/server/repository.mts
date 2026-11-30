@@ -1,3 +1,4 @@
+import { personalCardMaxAttempts } from "./personal-card-worker.mts";
 import { randomBytes } from "node:crypto";
 import { and, desc, eq, gt, isNull } from "drizzle-orm";
 import type { Database } from "../db/client.mts";
@@ -113,7 +114,7 @@ export function createRepository(db: Database, clock = () => new Date()) {
             leaseUntil: jobs.leaseUntil, finishedAt: jobs.finishedAt, payload: jobs.payload})
             .from(jobs).where(and(eq(jobs.orderId, owner.orderId), eq(jobs.kind, "personal_card"), eq(jobs.revision, 0))) : [];
           if (!job) return {status: 202, body: {state: "pending"}};
-          const state = job.finishedAt || (job.attempts >= 3 && job.leaseUntil && job.leaseUntil <= now) ? "failed" :
+          const state = job.finishedAt || (job.attempts >= personalCardMaxAttempts && job.leaseUntil && job.leaseUntil <= now) ? "failed" :
             job.payload ? "pending" : "input_required";
           return {status: 202, body: {state}};
         }

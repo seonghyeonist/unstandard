@@ -16,7 +16,7 @@ if (publicBind && (process.env.B2C_PAYMENT_MODE !== "sandbox" ||
   throw new Error("Sandbox HTTPS origin and access key are required for a public bind");
 }
 
-const { pool, handler, runCardJobs } = createRuntime(process.env);
+const { pool, handler, sweepCardJobs } = createRuntime(process.env, undefined, wakeCardJobs);
 const server = createServer((req, res) => {
   if (req.method === "GET" && req.url === "/healthz") {
     if (revision && /^[a-f0-9]{40}$/.test(revision)) res.setHeader("X-B2C-Revision", revision);
@@ -32,16 +32,44 @@ const server = createServer((req, res) => {
   }
   void handler(req, res);
 });
+const idleSweepMs = 6 * 60_000;
 let cardWork: Promise<void> | undefined;
-const cardTimer = setInterval(() => {
-  cardWork ??= runCardJobs().catch(() => console.error("b2c_card_worker_failed"))
-    .finally(() => { cardWork = undefined; });
-}, 6 * 60_000);
-cardTimer.unref();
-server.listen(port, host, () => console.info("b2c_server_listening"));
+let cardTimer: ReturnType<typeof setTimeout> | undefined;
+let rescanRequested = false;
+let stopping = false;
+
+function scheduleCardJobs(delay: number) {
+  if (stopping) return;
+  clearTimeout(cardTimer);
+  cardTimer = setTimeout(() => {
+    let nextDelay = idleSweepMs;
+    cardWork = sweepCardJobs().then((next) => {
+      if (next !== null) nextDelay = Math.min(idleSweepMs, Math.max(1_000, next - Date.now()));
+    }).catch(() => {
+      nextDelay = 30_000;
+      console.error("b2c_card_worker_failed");
+    }).finally(() => {
+      cardWork = undefined;
+      scheduleCardJobs(rescanRequested ? 0 : nextDelay);
+      rescanRequested = false;
+    });
+  }, delay);
+  cardTimer.unref();
+}
+
+function wakeCardJobs() {
+  if (cardWork) rescanRequested = true;
+  else scheduleCardJobs(0);
+}
+
+server.listen(port, host, () => {
+  console.info("b2c_server_listening");
+  wakeCardJobs();
+});
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.once(signal, () => {
-    clearInterval(cardTimer);
+    stopping = true;
+    clearTimeout(cardTimer);
     const deadline = setTimeout(() => {
       server.closeAllConnections();
       process.exitCode = 1;

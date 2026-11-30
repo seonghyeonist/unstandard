@@ -23,7 +23,9 @@ test("card output is stable in EN/KO and uses the submitted facts and elapsed ho
 
 test("explicit or recognizable refusal suppresses outgoing messages in both languages", () => {
   for (const patch of [{stopContact: true}, {event: "They told me: don't text me."},
-    {locale: "ko" as const, event: "연락하지 말라고 했다"}]) {
+    {event: "They asked me not to contact them."},
+    {locale: "ko" as const, event: "연락은 하지 말라고 했다"},
+    {locale: "ko" as const, event: "상대가 더 이상 연락을 원하지 않는다고 했다"}]) {
     const card = generatePersonalCard({...base, ...patch}, new Date(0));
     assert.equal(card.stopContact, true);
     assert.ok(Object.values(card.wording).every((note) => !note.includes(base.request)));
@@ -35,5 +37,12 @@ test("validates IANA zone, bounded inputs, tone and integer waiting time", () =>
   for (const patch of [{timeZone: "+01:00"}, {timeZone: "Seoul"}, {waitHours: 73},
     {event: "a".repeat(501)}, {waitedMinutes: 0.5}, {tone: "aggressive"}, {stopContact: "false"}]) {
     assert.equal(parseCardInput({...base, ...patch}), null);
+  }
+});
+
+
+test("a scheduling conflict still leaves a draft in both languages", () => {
+  for (const input of [base, {...base, locale: "ko" as const, event: "오늘은 통화가 어렵다고 했다"}]) {
+    assert.equal(generatePersonalCard(input, new Date(0)).stopContact, false);
   }
 });
