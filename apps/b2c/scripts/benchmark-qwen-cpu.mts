@@ -93,6 +93,7 @@ try {
         timings.push(Math.round(performance.now() - start));
       }
     }
+    console.error(JSON.stringify({caseNumber: index + 1, ...counts}));
   }
   const status = child.pid ? await readFile("/proc/" + child.pid + "/status", "utf8").catch(() => "") : "";
   const peak = /^VmHWM:\s+(\d+)/m.exec(status);
