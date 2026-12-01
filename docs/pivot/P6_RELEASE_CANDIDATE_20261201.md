@@ -31,7 +31,7 @@ Render [무료 플랜](https://render.com/docs/free) · [Cron 제한](https://re
 
 ## 로컬 모델 측정
 
-가중치와 실행기는 작업 디렉터리에만 둔다. CPU 실행만 사용한다. Qwen 쪽은 동일 EN/KO 합성 20건, JSON schema, 최대 생성 240 tokens, temperature 0, 4 threads로 비교한다. 동의 또는 재접촉 경계가 있는 4건은 모델을 호출하기 전에 제외한다. BGE-M3는 제3자 GGUF Q8_0 파일의 dense CLS 출력을 길이 100·500·1500자, 배치 1·8로 점검한다. 모델 해시와 실행기 빌드, 유효 출력 수, P50·P95, 메모리, 한계를 Draft 결과에 기록한다.
+가중치와 실행기는 작업 디렉터리에만 둔다. CPU 실행만 사용한다. Qwen 쪽은 동일 EN/KO 합성 20건, JSON schema, temperature 0, 4 threads로 비교한다. 기본 프로필은 최대 생성 240 tokens이며 `B2C_BENCH_PROFILE=concise`는 필드당 한 문장과 132 tokens로 제한한다. 재접촉 경계가 있는 4건은 모델 호출 전에 제외한다. BGE-M3는 제3자 GGUF Q8_0 파일의 dense CLS 출력을 길이 100·500·1500자, 배치 1·8로 점검한다. 모델 해시와 실행기 빌드, 유효 출력 수, P50·P95, 메모리, 한계를 Draft 결과에 기록한다.
 
 ```sh
 B2C_BENCH_THREADS=4 B2C_BENCH_REPEATS=3 node apps/b2c/scripts/benchmark-qwen-cpu.mts \
