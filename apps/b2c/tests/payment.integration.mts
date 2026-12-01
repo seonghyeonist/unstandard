@@ -29,7 +29,7 @@ import { processAiLease } from "../server/ai-worker.mts";
 import { productRate } from "../server/product-rate.mts";
 import { createRuntime } from "../server/runtime.mts";
 import { initializeRelationshipDeletionLog, openRelationshipDeletionLog } from "../server/relationship-deletion-log.mts";
-import { purgeExpiredRelationships, replayRelationshipDeletions } from "../server/relationship-retention.mts";
+import { purgeExpiredRelationships, replayRelationshipDeletions, verifyRelationshipReplay } from "../server/relationship-retention.mts";
 import { digestToken, issueSession } from "../server/session.mts";
 import { runPersonalCardJobs } from "../server/personal-card-worker.mts";
 import { generatePersonalCard } from "../server/personal-card.mts";
@@ -947,9 +947,12 @@ test("daily purge drains batches, reports locked rooms, and reapplies the indepe
   {skip: !process.env.B2C_PG_CLIENT_BIN && !process.env.B2C_PG_TOOLS_CONTAINER}, async () => {
     const folder = await mkdtemp(join(tmpdir(), "b2c-restore-"));
     const ledger = join(folder, "deletions.sqlite");
-    const env = {...process.env, B2C_PURGE_CONFIRM: "disposable-loopback", B2C_RELATIONSHIP_DELETION_LOG: ledger};
-    async function cli(command: string) {
-      const child = spawn(process.execPath, ["scripts/purge-relationships.mts", command], {env, stdio: ["ignore", "pipe", "pipe"]});
+    const lineage = randomUUID();
+    const env = {...process.env, B2C_PURGE_CONFIRM: "disposable-loopback", B2C_RELATIONSHIP_DELETION_LOG: ledger,
+      B2C_RELATIONSHIP_LINEAGE: lineage};
+    async function cli(command: string, override: NodeJS.ProcessEnv = {}) {
+      const child = spawn(process.execPath, ["scripts/purge-relationships.mts", command],
+        {env: {...env, ...override}, stdio: ["ignore", "pipe", "pipe"]});
       let output = "", error = "";
       child.stdout.setEncoding("utf8").on("data", (data: string) => { output += data; });
       child.stderr.setEncoding("utf8").on("data", (data: string) => { error += data; });
@@ -996,10 +999,13 @@ test("daily purge drains batches, reports locked rooms, and reapplies the indepe
     try {
       assert.equal((await cli("replay")).status, 1);
       assert.equal((await cli("initialize")).status, 0);
+      const wrongLineage = await cli("verify", {B2C_RELATIONSHIP_LINEAGE: randomUUID()});
+      assert.equal(wrongLineage.status, 1);
+      assert.match(wrongLineage.error, /relationship_deletion_log_lineage_mismatch/);
       const dump = pgTool("pg_dump", ["--format=custom", "--schema=b2c"]);
       assert.equal(dump.subarray(0, 5).toString(), "PGDMP");
 
-      const log = openRelationshipDeletionLog(ledger);
+      const log = openRelationshipDeletionLog(ledger, false, lineage);
       try {
         await assert.rejects(purgeExpiredRelationships(db, {record(ids) {
           log.record(ids);
@@ -1028,6 +1034,10 @@ test("daily purge drains batches, reports locked rooms, and reapplies the indepe
       assert.equal(drained.reduce((sum, result) => sum + result.body.purgedRooms, 0), 1);
       assert.ok(drained.every(({status}) => status === 0 || status === 75));
       assert.deepEqual((await cli("purge")).body, {purgedRooms: 0, remaining: false});
+      const verifiedSource = await cli("verify");
+      assert.equal(verifiedSource.status, 0);
+      assert.ok(verifiedSource.body.records >= 104);
+      assert.equal(verifiedSource.body.remaining, 0);
       assert.equal((await db.select().from(rooms).where(inArray(rooms.orderId, expiredIds))).length, 0);
 
       await pool.query(`create database "${dbName}"`);
@@ -1039,10 +1049,12 @@ test("daily purge drains batches, reports locked rooms, and reapplies the indepe
       const restored = drizzle(restorePool, {schema});
       assert.equal((await restored.select().from(rooms).where(inArray(rooms.orderId, expiredIds))).length, 104);
       assert.equal((await restored.select().from(cards).where(eq(cards.roomId, room.id))).length, 2);
-      const replayLog = openRelationshipDeletionLog(ledger, true);
+      const replayLog = openRelationshipDeletionLog(ledger, true, lineage);
       try {
+        assert.ok((await verifyRelationshipReplay(restored, replayLog)).remaining >= 104);
         assert.ok((await replayRelationshipDeletions(restored, replayLog)).purgedRooms >= 104);
         assert.deepEqual(await replayRelationshipDeletions(restored, replayLog), {purgedRooms: 0});
+        assert.equal((await verifyRelationshipReplay(restored, replayLog)).remaining, 0);
         assert.ok(expiredIds.every((id) => replayLog.list("", 1000).includes(id)));
       } finally {
         replayLog.close();

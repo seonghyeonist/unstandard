@@ -83,3 +83,4 @@ jobs:
           done
           curl --silent --user "b2c:$SMOKE_KEY" "$origin/api/b2c/me/card" | jq -e '.error == "unauthenticated"'
           curl --silent --request POST "$origin/api/b2c/webhooks/polar" | jq -e '.error == "invalid_signature"'
+          node scripts/verify-release-tls.mts "$origin"

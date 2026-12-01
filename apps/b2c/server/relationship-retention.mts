@@ -5,6 +5,7 @@ import type { RelationshipDeletionLog } from "./relationship-deletion-log.mts";
 import { roomLifetimeMs } from "./session.mts";
 
 const batchSize = 100;
+const relationshipJobs = ["personal_card", "ai_report", "recovery_mail"];
 
 function eligible(now: Date) {
   const stamp = now.toISOString();
@@ -16,7 +17,7 @@ function eligible(now: Date) {
 async function eraseRelationships(tx: Transaction, orderIds: string[], now: Date) {
   if (!orderIds.length) return 0;
   await tx.update(jobs).set({payload: null, finishedAt: sql`coalesce(${jobs.finishedAt}, ${now.toISOString()}::timestamptz)`, leaseUntil: null})
-    .where(and(inArray(jobs.orderId, orderIds), inArray(jobs.kind, ["personal_card", "ai_report", "recovery_mail"]),
+    .where(and(inArray(jobs.orderId, orderIds), inArray(jobs.kind, relationshipJobs),
       or(isNotNull(jobs.payload), isNotNull(jobs.leaseUntil), isNull(jobs.finishedAt))));
   await tx.delete(recoveryTokens).where(inArray(recoveryTokens.orderId, orderIds));
   return (await tx.delete(rooms).where(inArray(rooms.orderId, orderIds))).rowCount ?? 0;
@@ -61,6 +62,29 @@ export async function replayRelationshipDeletions(db: Database, log: Pick<Relati
       await tx.select({id: orders.id}).from(orders).where(inArray(orders.id, batch)).orderBy(orders.id).for("update");
       return eraseRelationships(tx, batch, now);
     });
+    after = batch[batch.length - 1];
+  }
+}
+
+export async function verifyRelationshipReplay(db: Database, log: Pick<RelationshipDeletionLog, "list">) {
+  let after = "";
+  let records = 0;
+  let remaining = 0;
+  for (;;) {
+    const batch = log.list(after, batchSize);
+    if (!batch.length) return {records, remaining};
+    const inLedger = sql.join(batch.map((id) => sql`${id}::uuid`), sql`, `);
+    const [result] = (await db.execute<{remaining: number}>(sql`
+      select count(distinct order_id)::integer as remaining from (
+        select order_id from b2c.rooms where order_id in (${inLedger})
+        union all select order_id from b2c.recovery_tokens where order_id in (${inLedger})
+        union all select order_id from b2c.jobs where order_id in (${inLedger})
+          and kind in ('personal_card', 'ai_report', 'recovery_mail')
+          and (payload is not null or lease_until is not null or finished_at is null)
+      ) r
+    `)).rows;
+    records += batch.length;
+    remaining += result.remaining;
     after = batch[batch.length - 1];
   }
 }
