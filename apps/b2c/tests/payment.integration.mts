@@ -1002,6 +1002,7 @@ test("daily purge drains batches, reports locked rooms, and reapplies the indepe
       const wrongLineage = await cli("verify", {B2C_RELATIONSHIP_LINEAGE: randomUUID()});
       assert.equal(wrongLineage.status, 1);
       assert.match(wrongLineage.error, /relationship_deletion_log_lineage_mismatch/);
+      const emptyCheckpoint = (await cli("checkpoint")).body.sha256;
       const dump = pgTool("pg_dump", ["--format=custom", "--schema=b2c"]);
       assert.equal(dump.subarray(0, 5).toString(), "PGDMP");
 
@@ -1034,7 +1035,14 @@ test("daily purge drains batches, reports locked rooms, and reapplies the indepe
       assert.equal(drained.reduce((sum, result) => sum + result.body.purgedRooms, 0), 1);
       assert.ok(drained.every(({status}) => status === 0 || status === 75));
       assert.deepEqual((await cli("purge")).body, {purgedRooms: 0, remaining: false});
-      const verifiedSource = await cli("verify");
+      const staleCheckpoint = await cli("verify", {B2C_RELATIONSHIP_CHECKPOINT: emptyCheckpoint});
+      assert.equal(staleCheckpoint.status, 1);
+      assert.match(staleCheckpoint.error, /relationship_deletion_log_checkpoint_mismatch/);
+      const checkpoint = await cli("checkpoint");
+      assert.equal(checkpoint.status, 0);
+      assert.ok(checkpoint.body.records >= 104);
+      assert.notEqual(checkpoint.body.sha256, emptyCheckpoint);
+      const verifiedSource = await cli("verify", {B2C_RELATIONSHIP_CHECKPOINT: checkpoint.body.sha256});
       assert.equal(verifiedSource.status, 0);
       assert.ok(verifiedSource.body.records >= 104);
       assert.equal(verifiedSource.body.remaining, 0);

@@ -22,8 +22,8 @@ Render [무료 플랜](https://render.com/docs/free) · [Cron 제한](https://re
 | 작업 | 명령 또는 성공 기준 |
 |---|---|
 | 최초 생성 | `B2C_PURGE_CONFIRM=disposable-loopback`, 일회용 `B2C_DATABASE_URL`, 절대 `B2C_RELATIONSHIP_DELETION_LOG` 경로 및 외부에 기록된 `B2C_RELATIONSHIP_LINEAGE` UUID를 지정하고 `node scripts/purge-relationships.mts initialize`를 한 번 실행한다. 기존 파일은 덮어쓰지 않는다. |
-| 일정과 재시도 | 앱 디렉터리에서 `TZ=UTC supercronic ops/relationship-maintenance.crontab`. 매일 02:15 UTC, 11:15 KST에 실행한다. 종료 코드 75는 기본 60초 간격으로 최대 세 번 시도한다. 마지막 실패나 다른 오류는 외부 감시로 전달한다. 마지막 성공 시각과 미처리 여부에 경보를 연결한다. |
-| 백업 복원 | 서비스 입구와 쓰기 작업을 정지한 채 별도 DB에 복원한다. 원본 계보의 현재 미변조 기록을 지정한다. `verify`로 되살아난 주문 수를 읽고 `replay`로 제거한 뒤 `verify`를 다시 실행한다. 계보 불일치·누락·손상은 실패한다. |
+| 일정과 재시도 | 앱 디렉터리에서 `TZ=UTC supercronic ops/relationship-maintenance.crontab`. 매일 02:15 UTC, 11:15 KST에 실행한다. 종료 코드 75는 기본 60초 간격으로 최대 세 번 시도한다. 마지막 실패나 다른 오류는 외부 감시로 전달한다. 성공 시 출력되는 삭제 기록의 건수와 체크포인트 해시는 복구 환경에서 덮어쓸 수 없는 감시 저장소에 남긴다. 마지막 성공 시각과 미처리 여부에 경보를 연결한다. |
+| 백업 복원 | 서비스 입구와 모든 쓰기 작업을 정지하고 원본 계보의 현재 기록에서 `checkpoint`를 실행한다. 자체 보관한 해시를 복원 환경의 `B2C_RELATIONSHIP_CHECKPOINT`에 넣는다. 별도 DB에 백업을 복원한 뒤 `verify`로 되살아난 주문 수를 읽고 `replay`로 제거한 뒤 `verify`를 다시 실행한다. 계보·해시 불일치, 누락, 손상은 실패한다. 복원 환경의 파일에서 계산한 해시를 승인 값으로 삼으면 이전 버전의 기록을 탐지할 수 없다. |
 | 서비스 재개 | `verify`의 `remaining=0`, 두 번째 `replay`의 추가 삭제 0건, 유효한 대조군과 정산 원장 보존을 증명한다. 백업 시각 이후의 결제·환불·분쟁을 대조하고 대상 SHA의 보호 HTTPS를 확인한다. |
 | 롤백 | 접근 차단을 유지한 채 호환 앱을 복구한다. DB를 다시 복원할 때마다 최신 독립 기록을 재적용하고 검증한다. |
 

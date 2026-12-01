@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { chmodSync, closeSync, openSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -48,6 +49,16 @@ export function openRelationshipDeletionLog(path: string, readOnly = false, line
       },
       list(after: string, limit: number) {
         return read.all(after, limit).map((item) => String(item.order_id));
+      },
+      checkpoint() {
+        const hash = createHash("sha256").update("b2c-relationship-log-v1\n").update(lineage ?? "").update("\n");
+        let records = 0;
+        for (const {order_id} of log.prepare("SELECT order_id FROM deleted ORDER BY order_id").iterate()) {
+          if (typeof order_id !== "string" || !lineageId.test(order_id)) throw new Error("invalid_relationship_deletion_record");
+          hash.update(order_id).update("\n");
+          records++;
+        }
+        return {records, sha256: hash.digest("hex")};
       },
       close: () => log.close(),
     };
