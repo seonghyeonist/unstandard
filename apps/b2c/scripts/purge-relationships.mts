@@ -11,16 +11,18 @@ const lineage = process.env.B2C_RELATIONSHIP_LINEAGE;
 if (!path || extra.length || !["initialize", "purge", "replay", "verify", "checkpoint"].includes(command)) {
   throw new Error("Set B2C_RELATIONSHIP_DELETION_LOG and use initialize, purge, replay, verify or checkpoint");
 }
+// CLI maintenance and restore always require an explicit lineage. Legacy unbound logs
+// are supported only by the low-level local test helper, never by this entrypoint.
+if (!lineage) throw new Error("relationship_lineage_required");
 if (command === "initialize") {
   initializeRelationshipDeletionLog(path, lineage);
 } else {
-  if ((command === "verify" || command === "checkpoint") && !lineage) throw new Error("relationship_lineage_required");
   const log = openRelationshipDeletionLog(path, command !== "purge", lineage);
   try {
     if (command === "checkpoint") {
       console.info(JSON.stringify(log.checkpoint()));
     } else {
-      if (lineage && command !== "purge" && log.checkpoint().sha256 !== process.env.B2C_RELATIONSHIP_CHECKPOINT) {
+      if (command !== "purge" && log.checkpoint().sha256 !== process.env.B2C_RELATIONSHIP_CHECKPOINT) {
         throw new Error("relationship_deletion_log_checkpoint_mismatch");
       }
       const {db, pool} = connectDatabase();
