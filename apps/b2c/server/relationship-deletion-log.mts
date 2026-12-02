@@ -15,6 +15,14 @@ function validateLedgerDirectory(path: string) {
       stats.uid !== process.getuid?.() || (stats.mode & 0o077) !== 0) {
     throw new Error("relationship_deletion_log_unsafe_directory");
   }
+  for (let parent = dirname(directory); ; parent = dirname(parent)) {
+    const ancestor = lstatSync(parent);
+    const writableWithoutStickyBit = (ancestor.mode & 0o022) !== 0 && (ancestor.mode & 0o1000) === 0;
+    if (!ancestor.isDirectory() || (ancestor.uid !== 0 && ancestor.uid !== stats.uid) || writableWithoutStickyBit) {
+      throw new Error("relationship_deletion_log_unsafe_directory");
+    }
+    if (parent === dirname(parent)) break;
+  }
 }
 
 function validateLedgerFile(path: string, required: boolean) {

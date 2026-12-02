@@ -44,6 +44,9 @@ test("deletion ledgers require a private directory and refuse aliased files and 
   const path = join(directory, "ledger.sqlite");
   const alias = directory + "-alias";
   try {
+    const nested = mkdtempSync(join(directory, "private-"));
+    chmodSync(directory, 0o770);
+    assert.throws(() => initializeRelationshipDeletionLog(join(nested, "ledger.sqlite")), /unsafe_directory/);
     chmodSync(directory, 0o750);
     assert.throws(() => initializeRelationshipDeletionLog(path), /unsafe_directory/);
     chmodSync(directory, 0o700);
