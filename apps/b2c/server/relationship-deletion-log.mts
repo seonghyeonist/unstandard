@@ -5,6 +5,21 @@ import { DatabaseSync } from "node:sqlite";
 
 const lineageId = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 
+export function relationshipDeletionCheckpoint(orderIds: Iterable<unknown>, lineage?: string) {
+  const hash = createHash("sha256").update("b2c-relationship-log-v1\n").update(lineage ?? "").update("\n");
+  let records = 0;
+  let previous = "";
+  for (const orderId of orderIds) {
+    if (typeof orderId !== "string" || !lineageId.test(orderId) || orderId <= previous) {
+      throw new Error("invalid_relationship_deletion_record");
+    }
+    hash.update(orderId).update("\n");
+    records++;
+    previous = orderId;
+  }
+  return {records, sha256: hash.digest("hex")};
+}
+
 function validateLedgerDirectory(path: string) {
   if (!isAbsolute(path)) throw new Error("An absolute relationship deletion log path is required");
   const directory = dirname(path);
@@ -96,14 +111,10 @@ export function openRelationshipDeletionLog(path: string, readOnly = false, line
         }
       },
       checkpoint() {
-        const hash = createHash("sha256").update("b2c-relationship-log-v1\n").update(lineage ?? "").update("\n");
-        let records = 0;
-        for (const {order_id} of log.prepare("SELECT order_id FROM deleted ORDER BY order_id").iterate()) {
-          if (typeof order_id !== "string" || !lineageId.test(order_id)) throw new Error("invalid_relationship_deletion_record");
-          hash.update(order_id).update("\n");
-          records++;
-        }
-        return {records, sha256: hash.digest("hex")};
+        const rows = log.prepare("SELECT order_id FROM deleted ORDER BY order_id").iterate();
+        return relationshipDeletionCheckpoint((function* () {
+          for (const row of rows) yield row.order_id;
+        })(), lineage);
       },
       close: () => log.close(),
     };

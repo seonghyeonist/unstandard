@@ -41,7 +41,11 @@ const server = createServer((req, res) => {
   }
   void handler(req, res);
 });
-const idleSweepMs = 6 * 60_000;
+const idleSweepMinutes = Number(process.env.B2C_IDLE_CARD_SWEEP_MINUTES ?? "6");
+if (!Number.isInteger(idleSweepMinutes) || idleSweepMinutes < 6 || idleSweepMinutes > 30) {
+  throw new Error("Invalid B2C_IDLE_CARD_SWEEP_MINUTES");
+}
+const idleSweepMs = idleSweepMinutes * 60_000;
 let cardWork: Promise<void> | undefined;
 let cardTimer: ReturnType<typeof setTimeout> | undefined;
 let rescanRequested = false;

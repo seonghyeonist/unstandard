@@ -9,3 +9,5 @@
 Current commands are permitted only against a verified disposable loopback PG17 fixture. Reproduce via `cd apps/b2c && npm run check` and the product CI migration and PG17 steps. A hash captured from the restored log itself is insufficient authorization. The snapshot patch does not implement an operation-wide distributed lease or enable any remote deletion.
 
 Use a canonical directory owned by the maintenance account with mode 0700 and keep the SQLite file and sidecars owner-only. Place the directory inside a filesystem hierarchy controlled by trusted operators. Alert on either nonzero field in `relationship_maintenance_finished`. Status 75 after three attempts means a retryable purge remained incomplete even if checkpoint capture succeeded. A captured hash alone must never be used to reopen ingress.
+
+The candidate [recovery authority deployment and protocol](../../../../apps/b2c/ops/recovery/README.md) define independent checkpoint storage, a durable exclusive operation and a read-only PG17 target probe. Provider setup, restored target identity issuance, and wiring those gates into remote replay and ingress are separate P9 work.
