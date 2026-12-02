@@ -38,6 +38,8 @@ export function openRelationshipDeletionLog(path: string, readOnly = false, line
     return {
       record(orderIds: readonly string[]) {
         if (!insert) throw new Error("The relationship deletion log is read-only");
+        // A malformed identifier must never poison an otherwise durable restore ledger.
+        if (orderIds.some((id) => !lineageId.test(id))) throw new Error("invalid_relationship_deletion_record");
         log.exec("BEGIN IMMEDIATE");
         try {
           for (const id of orderIds) insert.run(id);
