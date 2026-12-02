@@ -31,7 +31,7 @@ if (button) {
         const [code] = await post("orders/claim", {orderId: attempt.orderId});
         if (code === 200) {
           sessionStorage.removeItem("b2c-checkout");
-          say("Payment confirmed. The personal card is being prepared.", "결제를 확인했어요. 개인 카드를 준비하고 있어요.");
+          location.assign("/card?lang=" + (korean ? "ko" : "en"));
           return;
         }
         if (code !== 202 && code !== 503) break;
@@ -81,7 +81,7 @@ if (button) {
       if (token) {
         const [code] = await post("recovery/claim", {token});
         if (code !== 200) throw new Error();
-        say("Access recovered.", "구매 접근을 복구했어요.");
+        location.assign("/card?lang=" + (korean ? "ko" : "en"));
       } else {
         const [code] = await post("recovery/request", {email: form.email.value});
         if (code !== 202) throw new Error();

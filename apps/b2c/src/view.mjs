@@ -5,8 +5,8 @@ import { copy } from "./copy.mjs";
 /** @typedef {Partial<import("./receipt.mjs").Scores>} Draft */
 /** @typedef {ReturnType<import("./receipt.mjs").rankReceipt>} Receipt */
 
-/** @param {Locale} locale @param {Draft} draft @param {Receipt | null} receipt @param {boolean} ready */
-export function renderPage(locale, draft, receipt, ready) {
+/** @param {Locale} locale @param {Draft} draft @param {Receipt | null} receipt @param {boolean} ready @param {boolean} checkoutAvailable */
+export function renderPage(locale, draft, receipt, ready, checkoutAvailable = false) {
   const t = copy[locale];
   return `
     <a class="skip" href="#main">${t.skip}</a>
@@ -20,6 +20,7 @@ export function renderPage(locale, draft, receipt, ready) {
           <h1>${t.title}</h1>
           <p>${t.intro}</p>
           <a class="primary" href="#quiz" ${ready ? "" : "hidden"}>${t.start} <span aria-hidden="true">↓</span></a>
+          <p><a href="/?sample=1&lang=${locale}#sample-title">${locale === "ko" ? "개인 카드 예시 보기" : "Open the sample card"}</a></p>
         </div>
         <figure class="sample" aria-labelledby="sample-title">
           <figcaption id="sample-title">
@@ -45,7 +46,9 @@ export function renderPage(locale, draft, receipt, ready) {
             <p>${t.paidInfo}</p>
             <p>${t.absence}</p>
             <p class="muted">${t.access}</p>
-            <p class="closed">${t.closed}</p>
+            ${checkoutAvailable ?
+              `<p><a href="/checkout?lang=${locale}">${locale === "ko" ? "샌드박스 결제 페이지 열기" : "Open the Sandbox checkout page"}</a></p>` :
+              `<p class="closed">${t.closed}</p>`}
           </div>
         </div>
       </section>

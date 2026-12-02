@@ -16,7 +16,7 @@ if (publicBind && (process.env.B2C_PAYMENT_MODE !== "sandbox" ||
   throw new Error("Sandbox HTTPS origin and access key are required for a public bind");
 }
 
-const { pool, handler } = createRuntime(process.env);
+const { pool, handler, sweepCardJobs } = createRuntime(process.env, undefined, wakeCardJobs);
 const server = createServer((req, res) => {
   if (req.method === "GET" && req.url === "/healthz") {
     if (revision && /^[a-f0-9]{40}$/.test(revision)) res.setHeader("X-B2C-Revision", revision);
@@ -30,11 +30,59 @@ const server = createServer((req, res) => {
     }).end();
     return;
   }
+  if (req.method === "GET" && req.url === "/readyz") {
+    // Probe through the app's own role and require a table from the current schema.
+    void pool.query("select 1 from b2c.funnel_events limit 0").then(() => {
+      res.writeHead(204, { "Cache-Control": "no-store" }).end();
+    }, () => {
+      res.writeHead(503, { "Cache-Control": "no-store" }).end();
+    });
+    return;
+  }
   void handler(req, res);
 });
-server.listen(port, host, () => console.info("b2c_server_listening"));
+const idleSweepMinutes = Number(process.env.B2C_IDLE_CARD_SWEEP_MINUTES ?? "6");
+if (!Number.isInteger(idleSweepMinutes) || idleSweepMinutes < 6 || idleSweepMinutes > 30) {
+  throw new Error("Invalid B2C_IDLE_CARD_SWEEP_MINUTES");
+}
+const idleSweepMs = idleSweepMinutes * 60_000;
+let cardWork: Promise<void> | undefined;
+let cardTimer: ReturnType<typeof setTimeout> | undefined;
+let rescanRequested = false;
+let stopping = false;
+
+function scheduleCardJobs(delay: number) {
+  if (stopping) return;
+  clearTimeout(cardTimer);
+  cardTimer = setTimeout(() => {
+    let nextDelay = idleSweepMs;
+    cardWork = sweepCardJobs().then((next) => {
+      if (next !== null) nextDelay = Math.min(idleSweepMs, Math.max(1_000, next - Date.now()));
+    }).catch(() => {
+      nextDelay = 30_000;
+      console.error("b2c_card_worker_failed");
+    }).finally(() => {
+      cardWork = undefined;
+      scheduleCardJobs(rescanRequested ? 0 : nextDelay);
+      rescanRequested = false;
+    });
+  }, delay);
+  cardTimer.unref();
+}
+
+function wakeCardJobs() {
+  if (cardWork) rescanRequested = true;
+  else scheduleCardJobs(0);
+}
+
+server.listen(port, host, () => {
+  console.info("b2c_server_listening");
+  wakeCardJobs();
+});
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.once(signal, () => {
+    stopping = true;
+    clearTimeout(cardTimer);
     const deadline = setTimeout(() => {
       server.closeAllConnections();
       process.exitCode = 1;
@@ -42,7 +90,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
     deadline.unref();
     server.close(() => {
       clearTimeout(deadline);
-      void pool.end().catch(() => { process.exitCode = 1; });
+      void Promise.resolve(cardWork).then(() => pool.end()).catch(() => { process.exitCode = 1; });
     });
   });
 }

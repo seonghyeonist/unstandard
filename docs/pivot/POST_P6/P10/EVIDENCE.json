@@ -1,0 +1,23 @@
+{
+  "package": "P10",
+  "status": "partial",
+  "verifiedBaseline": {
+    "sha": "103e6be459df857beba8ed6a728da1e23e88bc4c",
+    "run": 46795172850,
+    "job": 143167402613
+  },
+  "candidateRevision": "This Git commit; see matching B2C product push CI for candidate evidence.",
+  "scopeEvidence": [
+    "40_holdout_rows",
+    "60_input_contract_checks"
+  ],
+  "open": [
+    "model_reruns",
+    "semantic_guard_and_fallback",
+    "target_cost"
+  ],
+  "newProviderProvisioning": 0,
+  "newPaymentOrRefund": 0,
+  "newCustomerDeletion": 0,
+  "billingVerified": false
+}

@@ -1,5 +1,6 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "git": {"deploymentEnabled": {"pivot/b2c-v4-product-acceleration": false}},
   "framework": null,
   "buildCommand": "npm run build",
   "installCommand": "npm ci",
@@ -8,7 +9,8 @@
     "api/b2c/**/*.ts": { "includeFiles": "{server,db}/*.mts" }
   },
   "routes": [
-    {"src": "/(checkout|recover)", "dest": "/api/b2c/$1", "continue": false},
+    {"src": "/", "dest": "/api/b2c/landing", "continue": false},
+    {"src": "/(checkout|recover|card|invite|pair)", "dest": "/api/b2c/$1", "continue": false},
     {"handle": "filesystem"}
   ]
 }

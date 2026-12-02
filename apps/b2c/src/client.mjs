@@ -8,7 +8,7 @@ if (root instanceof HTMLElement) mount(root);
 /** @param {HTMLElement} root */
 function mount(root) {
   /** @type {import("./view.mjs").Locale} */
-  let locale = document.documentElement.lang === "ko" ? "ko" : "en";
+  let locale = new URLSearchParams(location.search).get("lang") === "ko" || document.documentElement.lang === "ko" ? "ko" : "en";
   /** @type {import("./view.mjs").Draft} */
   let draft = {};
   /** @type {import("./view.mjs").Receipt | null} */
@@ -18,7 +18,7 @@ function mount(root) {
   function render() {
     document.documentElement.lang = locale;
     document.title = copy[locale].title + " | unstandard";
-    root.innerHTML = renderPage(locale, draft, receipt, true);
+    root.innerHTML = renderPage(locale, draft, receipt, true, root.dataset.checkout === "available");
   }
 
   function readDraft() {

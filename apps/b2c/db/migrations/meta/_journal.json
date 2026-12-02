@@ -15,6 +15,27 @@
       "when": 1795153316324,
       "tag": "0001_paddle_payment",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1795906814271,
+      "tag": "0002_conversation_checkins",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1795907326457,
+      "tag": "0003_ai_foundation",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1795907576289,
+      "tag": "0004_product_funnel",
+      "breakpoints": true
     }
   ]
 }

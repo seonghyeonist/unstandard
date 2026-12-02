@@ -1,0 +1,9 @@
+# P7-B · deployment preparation
+
+Keep the candidate private. Resolve a separate project, region, compute plan, backup window, egress and tax/FX quote before applying a deployment declaration. Use independent roles for app, migration, purge and restore. Give the app no access to the deletion journal; constrain the maintenance account to its tables and append path. The independent publisher needs authenticated, monotonic checkpoint publication and an account/credential and recovery path separated from Neon. Logs and alerts should carry counts, timestamps, status and revision only. Rollback closes ingress, stops the scheduler and retains both storage domains.
+
+The existing Dockerfile and GitHub Actions workflow provide loopback smoke. That Docker image runs the app as a non-root user and does not package the maintenance scripts or Supercronic. A deployable IaC/worker image and end-to-end dry run remain open. An infrastructure quote needs the provider line items, region, taxes, forecast/high-water usage, cap behavior, invoice currency and cancellation terms. Suspend/terminate the new candidate if scope diverges, while preserving verification records.
+
+For the local preparation only, render `docker compose -f apps/b2c/ops/compose.rehearsal.yml config --quiet`. The declaration uses an internal network and a disposable volume with no published port. In a disposable Docker runner, `docker compose -f apps/b2c/ops/compose.rehearsal.yml up -d --build --wait` builds and migrates the fixture; use `down --volumes` with the same file only after confirming that this is the disposable project. Never use that declaration for remote operations.
+
+Product CI runs the Compose fixture with a run-specific project name, waits for migrated app readiness, and removes its volumes on exit. Match the workflow run to the candidate revision before claiming a pass. This fixture uses one disposable host and does not establish remote durability or recovery-domain separation.

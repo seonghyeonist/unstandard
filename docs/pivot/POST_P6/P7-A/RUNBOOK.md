@@ -1,0 +1,13 @@
+# P7-A · restore gates
+
+1. Keep ingress closed, stop workers and acquire a single fenced maintenance lease. Bind the approved environment, provider project/branch/endpoint, database name and role, lineage, artifact SHA and lease generation. Require attestations from trusted configuration and the control plane. Treat DNS or loopback alone as insufficient identity.
+2. Load the latest externally trusted checkpoint for that lineage. Require a current monotonically increasing generation and authenticated matching records/hash. If replication has failed, freshness cannot be shown, or the original durable ledger is unavailable, leave ingress closed.
+3. Restore PG17 into a distinct target. Apply deletion replay and verify no room, recovery token or relationship job payload remains for recorded orders. Run replay again and confirm zero changes. Validate the live control and settlement ledger, then reconcile payment events after the backup timestamp.
+4. Keep order IDs/lineage restricted and encrypted as potentially identifiable records. Inventory room/member, personal and shared card, invite, submission, vote, check-in, AI report, recovery token, and job payload; verify cascades and record backups, logs and exports as separate surfaces. Use a ledger retention window covering every restorable backup plus restore backlog. Confirm the deadline before pruning ledger entries.
+5. Preserve ingress shutdown across failed restore, checksum, replication, generation, authorization or reconciliation. Roll back the app only after compatibility has been checked and without restoring deleted data.
+
+Current commands are permitted only against a verified disposable loopback PG17 fixture. Reproduce via `cd apps/b2c && npm run check` and the product CI migration and PG17 steps. A hash captured from the restored log itself is insufficient authorization. The snapshot patch does not implement an operation-wide distributed lease or enable any remote deletion.
+
+Use a canonical directory owned by the maintenance account with mode 0700 and keep the SQLite file and sidecars owner-only. Place the directory inside a filesystem hierarchy controlled by trusted operators. Alert on either nonzero field in `relationship_maintenance_finished`. Status 75 after three attempts means a retryable purge remained incomplete even if checkpoint capture succeeded. A captured hash alone must never be used to reopen ingress.
+
+The candidate [recovery authority deployment and protocol](../../../../apps/b2c/ops/recovery/README.md) define independent checkpoint storage, a durable exclusive operation and a read-only PG17 target probe. Provider setup, restored target identity issuance, and wiring those gates into remote replay and ingress are separate P9 work.

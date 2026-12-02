@@ -1,0 +1,2 @@
+# TZ=UTC in the scheduler process. Run from the B2C app directory.
+15 2 * * * node scripts/run-relationship-maintenance.mts
