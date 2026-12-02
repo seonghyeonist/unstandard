@@ -4,6 +4,12 @@ const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const hash = /^[0-9a-f]{64}$/;
 const maxBodyBytes = 384 * 1024;
 const maxEnvelopeLength = 256 * 1024;
+const restoreNext = new Map([
+  ["locked", "restoring"],
+  ["restoring", "replaying"],
+  ["replaying", "verifying"],
+  ["verifying", "verified"],
+]);
 const response = (status, data) => Response.json(data, {status, headers: {"Cache-Control": "no-store"}});
 
 function matchesToken(header, secret) {
@@ -49,7 +55,7 @@ export async function handleRecoveryRequest(storage, env, request) {
   const operator = matchesToken(header, env.RECOVERY_OPERATOR_TOKEN);
   const maintainer = matchesToken(header, env.RECOVERY_MAINTENANCE_TOKEN);
   if (!operator && !maintainer) return response(401, {error: "unauthorized"});
-  if (request.method !== "POST" || !["/acquire", "/publish", "/release"].includes(action)) {
+  if (request.method !== "POST" || !["/acquire", "/publish", "/transition", "/release"].includes(action)) {
     return response(404, {error: "unknown_operation"});
   }
   const body = await parseBody(request);
@@ -79,20 +85,40 @@ export async function handleRecoveryRequest(storage, env, request) {
       if (lock) return [409, {error: "operation_in_progress"}];
       if (await tx.get("used:" + operationId)) return [409, {error: "operation_already_used"}];
       await tx.put("used:" + operationId, true);
-      await tx.put("active", {operationId, purpose, generation});
+      await tx.put("active", {operationId, purpose, generation, ...(operator ? {phase: "locked"} : {})});
       return [200, {generation, checkpoint: operator ? head : undefined}];
     }
     if (!ownsLock) return [409, {error: "operation_not_held"}];
+    if (action === "/transition") {
+      if (!operator || body.generation !== generation || lock.generation !== generation ||
+          !head || body.sha256 !== head.sha256) {
+        return [409, {error: "restore_checkpoint_changed"}];
+      }
+      if (typeof body.phase !== "string") return [400, {error: "invalid_restore_phase"}];
+      const phase = lock.phase ?? "locked";
+      if (body.expectedPhase !== phase ||
+          (body.phase !== restoreNext.get(phase) &&
+            !(body.phase === "quarantined" && phase !== "quarantined"))) {
+        return [409, {error: "restore_phase_mismatch"}];
+      }
+      await tx.put("active", {...lock, phase: body.phase});
+      return [200, {generation, phase: body.phase}];
+    }
     if (action === "/release") {
       if (maintainer && generation <= lock.generation) return [409, {error: "checkpoint_unpublished"}];
       if (operator && !["verified", "aborted"].includes(body.disposition)) {
         return [400, {error: "restore_disposition_required"}];
       }
+      if (operator && ((body.disposition === "verified" &&
+          (lock.phase !== "verified" || lock.generation !== generation)) ||
+          (body.disposition === "aborted" && !["locked", "quarantined"].includes(lock.phase ?? "locked")))) {
+        return [409, {error: "restore_release_not_allowed"}];
+      }
       await tx.delete("active");
       return [200, {generation}];
     }
     if (body.generation !== generation || generation === Number.MAX_SAFE_INTEGER ||
-        (head && body.records < head.records)) return [409, {error: "stale_generation"}];
+        (head && (body.records < head.records || (body.records === head.records && body.sha256 !== head.sha256)))) return [409, {error: "stale_generation"}];
     const next = {lineage: env.RECOVERY_LINEAGE, generation: generation + 1, sha256: body.sha256,
       records: body.records, encryptedLedger: body.encryptedLedger};
     await tx.put("head", next);
