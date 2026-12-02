@@ -1,8 +1,13 @@
+import {recoveryReceiptHash} from "./recovery-receipt.mjs";
+
 // The coordinator lives in a separate failure domain. Its executor never receives
 // authority to reset generations or expire an active operation.
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const hash = /^[0-9a-f]{64}$/;
-const maxBodyBytes = 384 * 1024;
+const maxBodyBytes = 640 * 1024;
+const maxRecords = 5313;
+const genesisReceipt = "0".repeat(64);
+const recordTag = /^[A-Za-z0-9_-]{43}$/;
 const maxEnvelopeLength = 256 * 1024;
 const restoreNext = new Map([
   ["locked", "restoring"],
@@ -65,7 +70,10 @@ export async function handleRecoveryRequest(storage, env, request) {
   const {operationId} = body;
   const purpose = operator ? "restore" : "maintenance";
   if (action === "/publish" && (operator || !hash.test(body.sha256 ?? "") ||
-      !Number.isSafeInteger(body.records) || body.records < 0 ||
+      !Number.isSafeInteger(body.records) || body.records < 0 || body.records > maxRecords ||
+      !Array.isArray(body.recordTags) || body.recordTags.length !== body.records ||
+      body.recordTags.some((tag, index) => typeof tag !== "string" || !recordTag.test(tag) ||
+        (index > 0 && body.recordTags[index - 1] >= tag)) ||
       typeof body.encryptedLedger !== "string" || body.encryptedLedger.length < 38 ||
       body.encryptedLedger.length > maxEnvelopeLength || !/^[A-Za-z0-9_-]+$/.test(body.encryptedLedger))) {
     return response(400, {error: "invalid_checkpoint"});
@@ -80,8 +88,12 @@ export async function handleRecoveryRequest(storage, env, request) {
     const lock = await tx.get("active");
     const ownsLock = lock?.operationId === operationId && lock.purpose === purpose;
     if (head && head.lineage !== env.RECOVERY_LINEAGE) return [409, {error: "authority_lineage_mismatch"}];
+    if (head && (!hash.test(head.receiptHash ?? "") || !Array.isArray(head.recordTags))) {
+      return [409, {error: "authority_legacy_checkpoint"}];
+    }
     if (action === "/acquire") {
       if (body.generation !== generation || (operator && !head)) return [409, {error: "stale_generation"}];
+      if (head && body.receiptHash !== head.receiptHash) return [409, {error: "receipt_mismatch"}];
       if (lock) return [409, {error: "operation_in_progress"}];
       if (await tx.get("used:" + operationId)) return [409, {error: "operation_already_used"}];
       await tx.put("used:" + operationId, true);
@@ -117,12 +129,29 @@ export async function handleRecoveryRequest(storage, env, request) {
       await tx.delete("active");
       return [200, {generation}];
     }
-    if (body.generation !== generation || generation === Number.MAX_SAFE_INTEGER ||
-        (head && (body.records < head.records || (body.records === head.records && body.sha256 !== head.sha256)))) return [409, {error: "stale_generation"}];
-    const next = {lineage: env.RECOVERY_LINEAGE, generation: generation + 1, sha256: body.sha256,
-      records: body.records, encryptedLedger: body.encryptedLedger};
-    await tx.put("head", next);
-    return [200, {generation: next.generation}];
+    if (body.generation !== lock.generation || lock.generation === Number.MAX_SAFE_INTEGER) {
+      return [409, {error: "stale_generation"}];
+    }
+    const next = {lineage: env.RECOVERY_LINEAGE, generation: body.generation + 1, sha256: body.sha256,
+      records: body.records, encryptedLedger: body.encryptedLedger, recordTags: body.recordTags};
+    const previousReceiptHash = generation === next.generation ? head.previousReceiptHash : head?.receiptHash ?? genesisReceipt;
+    const receiptHash = await recoveryReceiptHash(next, previousReceiptHash);
+    if (generation === next.generation) {
+      if (head.receiptHash === receiptHash) return [200, {generation, receiptHash}];
+      return [409, {error: "publication_already_committed"}];
+    }
+    if (generation !== body.generation) return [409, {error: "stale_generation"}];
+    const previousTags = new Set(head?.recordTags ?? []);
+    const addedTags = next.recordTags.filter((tag) => !previousTags.delete(tag));
+    if (previousTags.size || (head && !addedTags.length && body.sha256 !== head.sha256)) {
+      return [409, {error: "checkpoint_not_append_only"}];
+    }
+    const historyKey = "receipt:" + next.generation;
+    if (await tx.get(historyKey)) return [409, {error: "receipt_already_exists"}];
+    await tx.put(historyKey, {receiptHash, previousReceiptHash, sha256: next.sha256,
+      generation: next.generation, firstSequence: (head?.records ?? 0) + 1, addedTags});
+    await tx.put("head", {...next, previousReceiptHash, receiptHash});
+    return [200, {generation: next.generation, receiptHash}];
   });
   return response(status, data);
 }
