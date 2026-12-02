@@ -1014,6 +1014,8 @@ test("daily purge drains batches, reports locked rooms, and reapplies the indepe
 
       const log = openRelationshipDeletionLog(ledger, false, lineage);
       try {
+        assert.throws(() => log.record([orderId, "invalid-uuid"]), /invalid_relationship_deletion_record/);
+        assert.deepEqual(log.checkpoint(), {records: 0, sha256: emptyCheckpoint});
         await assert.rejects(purgeExpiredRelationships(db, {record(ids) {
           log.record(ids);
           throw new Error("fixture interruption after the independent commit");
