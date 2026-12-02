@@ -84,3 +84,19 @@ jobs:
           curl --silent --user "b2c:$SMOKE_KEY" "$origin/api/b2c/me/card" | jq -e '.error == "unauthenticated"'
           curl --silent --request POST "$origin/api/b2c/webhooks/polar" | jq -e '.error == "invalid_signature"'
           node scripts/verify-release-tls.mts "$origin"
+      - name: Start and remove the isolated Compose rehearsal
+        run: |
+          compose=(docker compose -p "b2c-rehearsal-${GITHUB_RUN_ID}" -f ops/compose.rehearsal.yml)
+          cleanup() {
+            local status=$?
+            if (( status != 0 )); then "${compose[@]}" ps --all; fi
+            "${compose[@]}" down --volumes --timeout 10 || exit 1
+            return "$status"
+          }
+          trap cleanup EXIT
+          "${compose[@]}" config --quiet
+          "${compose[@]}" up -d --build --wait --wait-timeout 120
+          "${compose[@]}" exec -T app node -e '
+            fetch("http://127.0.0.1:8080/readyz", {signal: AbortSignal.timeout(5000)})
+              .then(response => { if (response.status !== 204) process.exitCode = 1; })
+              .catch(() => { process.exitCode = 1; });'

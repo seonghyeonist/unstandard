@@ -1035,6 +1035,14 @@ test("daily purge drains batches, reports locked rooms, and reapplies the indepe
         assert.ok(batch.body.purgedRooms >= 103);
         assert.equal(batch.body.remaining, true);
         assert.deepEqual((await cli("purge")).body, {purgedRooms: 0, remaining: true});
+        const maintenance = spawnSync(process.execPath, ["scripts/run-relationship-maintenance.mts"],
+          {env: {...env, B2C_PURGE_RETRY_MS: "50"}, encoding: "utf8", timeout: 15_000});
+        assert.equal(maintenance.status, 75, maintenance.error?.message ?? maintenance.stderr);
+        const observations = maintenance.stdout.trim().split("\n").map((line) => JSON.parse(line));
+        assert.equal(observations.filter(({event, status}) => event === "relationship_maintenance_attempt" && status === 75).length, 3);
+        assert.ok(observations.some(({records, sha256}) => records >= 103 && /^[a-f0-9]{64}$/.test(sha256)));
+        assert.deepEqual(observations.at(-1),
+          {event: "relationship_maintenance_finished", attempt: 3, status: 75, checkpointStatus: 0});
       } finally {
         await lock.query("rollback");
         lock.release();

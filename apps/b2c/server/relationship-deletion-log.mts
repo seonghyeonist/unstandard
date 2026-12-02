@@ -1,13 +1,38 @@
 import { createHash } from "node:crypto";
-import { chmodSync, closeSync, openSync } from "node:fs";
-import { isAbsolute } from "node:path";
+import { closeSync, lstatSync, openSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, normalize } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 const lineageId = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 
-export function initializeRelationshipDeletionLog(path: string, lineage?: string) {
+function validateLedgerDirectory(path: string) {
   if (!isAbsolute(path)) throw new Error("An absolute relationship deletion log path is required");
+  const directory = dirname(path);
+  // SQLite opens by pathname. Keep the ledger and its sidecars inside a directory
+  // controlled by the maintenance account, without symbolic links in the path.
+  const stats = lstatSync(directory);
+  if (!stats.isDirectory() || realpathSync(directory) !== normalize(directory) ||
+      stats.uid !== process.getuid?.() || (stats.mode & 0o077) !== 0) {
+    throw new Error("relationship_deletion_log_unsafe_directory");
+  }
+}
+
+function validateLedgerFile(path: string, required: boolean) {
+  const stats = lstatSync(path, {throwIfNoEntry: required});
+  if (stats && (!stats.isFile() || stats.nlink !== 1 ||
+      stats.uid !== process.getuid?.() || (stats.mode & 0o077) !== 0)) {
+    throw new Error("relationship_deletion_log_unsafe_file");
+  }
+}
+
+function validateLedgerSidecars(path: string) {
+  for (const suffix of ["-journal", "-wal", "-shm"]) validateLedgerFile(path + suffix, false);
+}
+
+export function initializeRelationshipDeletionLog(path: string, lineage?: string) {
+  validateLedgerDirectory(path);
   if (lineage !== undefined && !lineageId.test(lineage)) throw new Error("invalid_relationship_lineage");
+  validateLedgerSidecars(path);
   closeSync(openSync(path, "wx", 0o600));
   const log = new DatabaseSync(path);
   try {
@@ -16,16 +41,17 @@ export function initializeRelationshipDeletionLog(path: string, lineage?: string
       log.exec("CREATE TABLE restore_identity (id INTEGER PRIMARY KEY CHECK (id = 1), lineage TEXT NOT NULL)");
       log.prepare("INSERT INTO restore_identity VALUES (1, ?)").run(lineage);
     }
-    chmodSync(path, 0o600);
   } finally {
     log.close();
   }
 }
 
 export function openRelationshipDeletionLog(path: string, readOnly = false, lineage?: string) {
-  if (!isAbsolute(path)) throw new Error("An absolute relationship deletion log path is required");
+  validateLedgerDirectory(path);
   if (lineage !== undefined && !lineageId.test(lineage)) throw new Error("invalid_relationship_lineage");
-  // SQLite's read/write constructor can create files. Require the initialized file first.
+  // Check the existing file before SQLite's read/write constructor can create it.
+  validateLedgerFile(path, true);
+  validateLedgerSidecars(path);
   closeSync(openSync(path, readOnly ? "r" : "r+"));
   const log = new DatabaseSync(path, {readOnly});
   try {
