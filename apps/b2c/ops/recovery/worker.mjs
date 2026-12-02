@@ -7,8 +7,10 @@ export class RecoveryAuthority extends DurableObject {
   }
 }
 
-export default {
+const worker = {
   fetch(request, env) {
     return env.AUTHORITY.getByName("unstandard-b2c-recovery-v1").fetch(request);
   },
 };
+
+export default worker;

@@ -60,3 +60,31 @@ test("the external ledger bundle authenticates ciphertext and its pinned metadat
   assert.throws(() => openRecoveryLedger({...envelope, encryptedLedger: tampered.toString("base64url")}, checkpoint, key),
     /invalid_recovery_envelope/);
 });
+
+test("restore preflight obtains one trusted grant before probing the pinned database", async () => {
+  const {prepareRecovery} = await import("../server/recovery-preflight.mts");
+  const {relationshipDeletionCheckpoint} = await import("../server/relationship-deletion-log.mts");
+  const lineage = randomUUID(), orderId = randomUUID();
+  const target: RecoveryTarget = {host: "ep-restore.us-east-2.aws.neon.tech", port: 5432,
+    database: "unstandard_b2c", role: "restore_runner", lineage, targetId: randomUUID()};
+  const connectionString = "postgresql://restore_runner:fixture@" + target.host + "/unstandard_b2c";
+  const checkpoint = {lineage, generation: 1, ...relationshipDeletionCheckpoint([orderId], lineage)};
+  const ledgerKey = randomBytes(32);
+  const envelope = sealRecoveryLedger(checkpoint, Buffer.from(orderId), ledgerKey);
+  const input = {authority: "https://authority.example.com", operationId: randomUUID(),
+    operatorToken: "a".repeat(64), checkpoint, target, connectionString, ledgerKey};
+  let probes = 0;
+  const inspectRecoveryTarget = async () => { probes++; };
+  await assert.rejects(prepareRecovery(input, {
+    inspectRecoveryTarget, fetch: async () => Response.json({}, {status: 409}),
+  }), /recovery_operation_not_acquired/);
+  await assert.rejects(prepareRecovery({...input, ledgerKey: randomBytes(32)}, {
+    inspectRecoveryTarget, fetch: async () => Response.json({generation: 1, checkpoint: envelope}),
+  }), /invalid_recovery_envelope/);
+  assert.equal(probes, 0);
+  const prepared = await prepareRecovery(input, {
+    inspectRecoveryTarget, fetch: async () => Response.json({generation: 1, checkpoint: envelope}),
+  });
+  assert.deepEqual(prepared, {operationId: input.operationId, orderIds: [orderId]});
+  assert.equal(probes, 1);
+});
