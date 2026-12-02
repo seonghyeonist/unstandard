@@ -470,7 +470,7 @@ test("a restarted Node runtime reclaims the real lease and delivers exactly one 
   });
   const ready = (child: ChildProcess) => eventual("runtime did not start", 10_000, async () => {
     if (child.exitCode !== null || child.signalCode !== null) throw new Error("runtime exited before ready");
-    const reply = await fetch(origin + "/healthz", {signal: AbortSignal.timeout(1000)}).catch(() => null);
+    const reply = await fetch(origin + "/readyz", {signal: AbortSignal.timeout(1000)}).catch(() => null);
     return reply?.status === 204 ? true : undefined;
   });
   const stop = async (child: ChildProcess, signal: NodeJS.Signals) => {

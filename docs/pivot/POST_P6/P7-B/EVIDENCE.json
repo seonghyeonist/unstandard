@@ -1,0 +1,23 @@
+{
+  "package": "P7-B",
+  "status": "partial",
+  "verifiedBaseline": {
+    "sha": "103e6be459df857beba8ed6a728da1e23e88bc4c",
+    "run": 46795172850,
+    "job": 143167402613
+  },
+  "candidateRevision": "This Git commit; see matching B2C product push CI for candidate evidence.",
+  "scopeEvidence": [
+    "read_only_metadata",
+    "public_pricing"
+  ],
+  "open": [
+    "hard_cap",
+    "isolated_iac_dry_run",
+    "off_host_storage"
+  ],
+  "newProviderProvisioning": 0,
+  "newPaymentOrRefund": 0,
+  "newCustomerDeletion": 0,
+  "billingVerified": false
+}

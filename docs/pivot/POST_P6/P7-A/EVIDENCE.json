@@ -1,0 +1,23 @@
+{
+  "package": "P7-A",
+  "status": "verified_baseline_and_partial_candidate",
+  "verifiedBaseline": {
+    "sha": "103e6be459df857beba8ed6a728da1e23e88bc4c",
+    "run": 46795172850,
+    "job": 143167402613
+  },
+  "candidateRevision": "This Git commit; see matching B2C product push CI for candidate evidence.",
+  "scopeEvidence": [
+    "exact_baseline_ci",
+    "sqlite_snapshot_regression"
+  ],
+  "open": [
+    "remote_target_binding",
+    "external_checkpoint",
+    "restore_fencing"
+  ],
+  "newProviderProvisioning": 0,
+  "newPaymentOrRefund": 0,
+  "newCustomerDeletion": 0,
+  "billingVerified": false
+}

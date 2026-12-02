@@ -1,0 +1,3 @@
+# P11 · release manifest
+
+Bind the final commit and image digest, migration version, trusted lineage/generation, private HTTPS endpoint, AI OFF, payment environment, operational schedule, alerts, RPO/RTO, approved cost/cap and rollback to completed evidence. Open a distinct approval for protected infrastructure and a later, distinct approval for public or Live access. The product contract and [privacy deletion rules](https://law.go.kr/lsLinkCommonInfo.do?chrClsCd=010202&lsJoLnkSeq=1029335625) must align with actual runtime/backup policy. Review any applicable [transaction-record retention](https://www.law.go.kr/LSW/lsInfoP.do?efYd=20260721&lsiSeq=288143) separately from relationship-content deletion.

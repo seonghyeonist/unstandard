@@ -30,6 +30,15 @@ const server = createServer((req, res) => {
     }).end();
     return;
   }
+  if (req.method === "GET" && req.url === "/readyz") {
+    // Probe through the app's own role and require a table from the current schema.
+    void pool.query("select 1 from b2c.funnel_events limit 0").then(() => {
+      res.writeHead(204, { "Cache-Control": "no-store" }).end();
+    }, () => {
+      res.writeHead(503, { "Cache-Control": "no-store" }).end();
+    });
+    return;
+  }
   void handler(req, res);
 });
 const idleSweepMs = 6 * 60_000;

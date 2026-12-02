@@ -56,6 +56,10 @@ try {
     const health = await probe("/healthz");
     assert.equal(health.status, 204);
     assert.equal(health.headers["x-b2c-revision"], revision);
+    assert.equal((await probe("/readyz")).status, 401);
+    const unready = await probe("/readyz", true);
+    assert.equal(unready.status, 503); // The image smoke intentionally has no reachable database.
+    assert.equal(unready.body, "");
     for (const path of ["/", "/?sample=1&lang=ko", "/checkout", "/card", "/invite", "/pair"]) {
       assert.equal((await probe(path)).status, 401);
       const protectedPage = await probe(path, true);

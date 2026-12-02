@@ -1,0 +1,57 @@
+# Disposable, egress-isolated fixture. No host port, host DB, cloud credentials, or deploy target.
+name: unstandard-b2c-local-rehearsal
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: b2c_runner
+      POSTGRES_PASSWORD: local-fixture-only
+      POSTGRES_DB: unstandard_b2c
+    volumes:
+      - pg_fixture:/var/lib/postgresql/data
+    networks: [fixture]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "b2c_runner", "-d", "unstandard_b2c"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+  migrate:
+    image: unstandard-b2c-local-rehearsal:fixture
+    pull_policy: build
+    build:
+      context: ..
+    network_mode: service:postgres
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      B2C_DATABASE_URL: postgresql://b2c_runner:local-fixture-only@127.0.0.1/unstandard_b2c
+      B2C_MIGRATE_CONFIRM: local-b2c
+    volumes:
+      - ../scripts/migrate.mts:/app/scripts/migrate.mts:ro
+    command: ["node", "scripts/migrate.mts"]
+  app:
+    image: unstandard-b2c-local-rehearsal:fixture
+    pull_policy: never
+    network_mode: service:postgres
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      PORT: "8080"
+      B2C_BIND_HOST: 127.0.0.1
+      B2C_ORIGIN: http://127.0.0.1:8080
+      B2C_DATABASE_URL: postgresql://b2c_runner:local-fixture-only@127.0.0.1/unstandard_b2c
+      B2C_AI_ENABLED: "false"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/readyz').then(r=>{if(r.status!==204)process.exitCode=1}).catch(()=>{process.exitCode=1})"]
+      interval: 5s
+      timeout: 4s
+      retries: 15
+networks:
+  fixture:
+    internal: true
+volumes:
+  pg_fixture:

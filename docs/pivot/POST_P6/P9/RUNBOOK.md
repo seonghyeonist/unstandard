@@ -1,0 +1,3 @@
+# P9 · rehearsal order
+
+After approval record the target project, image digest, SHA, owner, expiry and quota. Provision isolated services with ingress closed, verify no customer or payment traffic and verify the roles. Open protected ingress only after approved TLS, migrated PG17 readiness, auth denial, AI OFF and synthetic-paid absence. Run actual scheduled tick with failure, retry and independent alert observation. In separate restored PG17 measure downtime and recoverable point, run the P7-A restore gates, reconcile synthetic payments, then rehearse code/migration rollback and close ingress. Keep independent records and confirm cancellation/billing after teardown.
