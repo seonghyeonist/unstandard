@@ -52,6 +52,15 @@ export function openRelationshipDeletionLog(path: string, readOnly = false, line
       list(after: string, limit: number) {
         return read.all(after, limit).map((item) => String(item.order_id));
       },
+      async withReadSnapshot<T>(operation: () => Promise<T>): Promise<T> {
+        if (!readOnly) throw new Error("relationship_deletion_log_snapshot_requires_read_only");
+        log.exec("BEGIN");
+        try {
+          return await operation();
+        } finally {
+          log.exec("ROLLBACK");
+        }
+      },
       checkpoint() {
         const hash = createHash("sha256").update("b2c-relationship-log-v1\n").update(lineage ?? "").update("\n");
         let records = 0;

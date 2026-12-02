@@ -22,20 +22,30 @@ if (command === "initialize") {
     if (command === "checkpoint") {
       console.info(JSON.stringify(log.checkpoint()));
     } else {
-      if (command !== "purge" && log.checkpoint().sha256 !== process.env.B2C_RELATIONSHIP_CHECKPOINT) {
-        throw new Error("relationship_deletion_log_checkpoint_mismatch");
-      }
-      const {db, pool} = connectDatabase();
-      try {
-        if (command === "replay") {
-          console.info(JSON.stringify(await replayRelationshipDeletions(db, log)));
-        } else {
-          const result = command === "verify" ? await verifyRelationshipReplay(db, log) : await purgeExpiredRelationships(db, log);
-          console.info(JSON.stringify(result));
-          if (result.remaining) process.exitCode = 75;
+      const run = async () => {
+        const {db, pool} = connectDatabase();
+        try {
+          if (command === "replay") {
+            console.info(JSON.stringify(await replayRelationshipDeletions(db, log)));
+          } else {
+            const result = command === "verify" ? await verifyRelationshipReplay(db, log) : await purgeExpiredRelationships(db, log);
+            console.info(JSON.stringify(result));
+            if (result.remaining) process.exitCode = 75;
+          }
+        } finally {
+          await pool.end();
         }
-      } finally {
-        await pool.end();
+      };
+      if (command === "purge") {
+        await run();
+      } else {
+        // Bind the external checkpoint and all paginated reads to one SQLite snapshot.
+        await log.withReadSnapshot(async () => {
+          if (log.checkpoint().sha256 !== process.env.B2C_RELATIONSHIP_CHECKPOINT) {
+            throw new Error("relationship_deletion_log_checkpoint_mismatch");
+          }
+          await run();
+        });
       }
     }
   } finally {
