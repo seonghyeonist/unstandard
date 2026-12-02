@@ -998,6 +998,12 @@ test("daily purge drains batches, reports locked rooms, and reapplies the indepe
     let created = false;
     try {
       assert.equal((await cli("replay")).status, 1);
+      const missingLineage = {B2C_RELATIONSHIP_LINEAGE: ""};
+      for (const command of ["initialize", "purge", "replay", "verify", "checkpoint"]) {
+        const rejected = await cli(command, missingLineage);
+        assert.equal(rejected.status, 1);
+        assert.match(rejected.error, /relationship_lineage_required/);
+      }
       assert.equal((await cli("initialize")).status, 0);
       const wrongLineage = await cli("verify", {B2C_RELATIONSHIP_LINEAGE: randomUUID()});
       assert.equal(wrongLineage.status, 1);
@@ -1038,6 +1044,9 @@ test("daily purge drains batches, reports locked rooms, and reapplies the indepe
       const staleCheckpoint = await cli("verify", {B2C_RELATIONSHIP_CHECKPOINT: emptyCheckpoint});
       assert.equal(staleCheckpoint.status, 1);
       assert.match(staleCheckpoint.error, /relationship_deletion_log_checkpoint_mismatch/);
+      const staleReplay = await cli("replay", {B2C_RELATIONSHIP_CHECKPOINT: emptyCheckpoint});
+      assert.equal(staleReplay.status, 1);
+      assert.match(staleReplay.error, /relationship_deletion_log_checkpoint_mismatch/);
       const checkpoint = await cli("checkpoint");
       assert.equal(checkpoint.status, 0);
       assert.ok(checkpoint.body.records >= 104);
