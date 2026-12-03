@@ -1,0 +1,127 @@
+import assert from "node:assert/strict";
+import {spawn, type ChildProcess} from "node:child_process";
+import {randomBytes} from "node:crypto";
+import {once} from "node:events";
+import {createServer} from "node:http";
+import {setTimeout as delay} from "node:timers/promises";
+import {databaseTarget} from "../db/client.mts";
+import {createRuntime} from "../server/runtime.mts";
+import {hasSandboxAccess, sandboxAuthChallenge} from "../server/sandbox-access.mts";
+
+const database = databaseTarget();
+const revision = process.env.GITHUB_SHA ?? "";
+const clientPath = process.env.B2C_CLOUDFLARED;
+if (!database.local || process.env.B2C_DB_FIXTURES !== "disposable-loopback" ||
+    !clientPath || !/^[0-9a-f]{40}$/.test(revision)) {
+  throw new Error("Protected HTTPS verification requires an isolated PostgreSQL fixture and a pinned revision");
+}
+
+const secret = randomBytes(32).toString("hex");
+const auth = "Basic " + Buffer.from("b2c:" + secret).toString("base64");
+const pages = ["/", "/?sample=1&lang=ko", "/checkout", "/card", "/invite", "/pair"];
+const {pool, handler} = createRuntime({
+  NODE_ENV: "production", B2C_AI_ENABLED: "false",
+  B2C_ORIGIN: "http://127.0.0.1", B2C_DATABASE_URL: database.value,
+});
+const server = createServer((req, res) => {
+  if (!hasSandboxAccess(secret, req.headers.authorization)) {
+    res.writeHead(401, {"WWW-Authenticate": sandboxAuthChallenge, "Cache-Control": "no-store"}).end();
+    return;
+  }
+  if (req.method !== "GET") {
+    res.writeHead(405, {"Cache-Control": "no-store"}).end();
+    return;
+  }
+  if (req.url === "/readyz") {
+    void pool.query("select 1 from b2c.funnel_events limit 0").then(
+      () => res.writeHead(204, {"Cache-Control": "no-store", "X-B2C-Revision": revision}).end(),
+      () => res.writeHead(503, {"Cache-Control": "no-store"}).end(),
+    );
+    return;
+  }
+  if (!pages.includes(req.url ?? "")) {
+    res.writeHead(404, {"Cache-Control": "no-store"}).end();
+    return;
+  }
+  void handler(req, res);
+});
+
+function tunnelOrigin(child: ChildProcess) {
+  return new Promise<string>((resolve, reject) => {
+    let recent = "";
+    const timer = setTimeout(() => reject(new Error("protected_https_url_unavailable")), 30_000);
+    function parse(chunk: Buffer) {
+      recent = (recent + chunk.toString("utf8")).slice(-8192);
+      const url = recent.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com\b/i)?.[0];
+      if (url) {
+        clearTimeout(timer);
+        resolve(new URL(url).origin);
+      }
+    }
+    function stopped() {
+      clearTimeout(timer);
+      reject(new Error("protected_https_client_stopped"));
+    }
+    child.stdout?.on("data", parse);
+    child.stderr?.on("data", parse);
+    child.once("error", stopped);
+    child.once("exit", stopped);
+  });
+}
+
+let tunnel: ChildProcess | undefined;
+try {
+  await pool.query("select 1 from b2c.funnel_events limit 0");
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  tunnel = spawn(clientPath, ["tunnel", "--no-autoupdate", "--protocol", "http2",
+    "--url", "http://127.0.0.1:" + address.port], {stdio: ["ignore", "pipe", "pipe"]});
+  const origin = await tunnelOrigin(tunnel);
+  const probe = (path: string, authorized = false, method = "GET") =>
+    fetch(origin + path, {method, redirect: "error", signal: AbortSignal.timeout(4_000),
+      headers: authorized ? {authorization: auth} : {}});
+  let ready = false;
+  for (let n = 0; n < 18 && !ready; n++) {
+    const response = await probe("/readyz", true).catch(() => null);
+    ready = response?.status === 204 && response.headers.get("x-b2c-revision") === revision;
+    await response?.body?.cancel();
+    if (!ready) await delay(2000);
+  }
+  assert.ok(ready, "protected_https_rehearsal_not_ready");
+  const rejected = await probe("/readyz");
+  assert.equal(rejected.status, 401);
+  assert.equal(rejected.headers.get("www-authenticate"), sandboxAuthChallenge);
+  await rejected.body?.cancel();
+  for (const path of pages) {
+    const denied = await probe(path);
+    assert.equal(denied.status, 401);
+    await denied.body?.cancel();
+    const page = await probe(path, true);
+    assert.equal(page.status, 200);
+    assert.match(page.headers.get("cache-control") ?? "", /no-store/);
+    const content = await page.text();
+    if (path === "/?sample=1&lang=ko") assert.match(content, /<html lang="ko">/);
+  }
+  assert.equal((await probe("/api/b2c/webhooks/polar", true, "POST")).status, 405);
+  assert.equal((await probe("/api/b2c/me/ai", true)).status, 404);
+  const stopped = once(tunnel, "exit", {signal: AbortSignal.timeout(5000)});
+  tunnel.kill("SIGTERM");
+  await stopped;
+  let closed = false;
+  for (let n = 0; n < 6 && !closed; n++) {
+    const response = await probe("/readyz", true).catch(() => null);
+    closed = response !== null && [404, 502, 503, 530].includes(response.status);
+    await response?.body?.cancel();
+    if (!closed) await delay(1500);
+  }
+  assert.ok(closed, "protected_https_retirement_not_confirmed");
+  console.info(JSON.stringify({revision, passedAtUtc: new Date().toISOString(), ingress: "cloudflare-quick-tunnel",
+    database: "disposable-runner-pg17", protectedPages: pages.length, writesBlocked: true, tunnelClosed: true}));
+} finally {
+  if (tunnel?.exitCode === null && tunnel.signalCode === null) tunnel.kill("SIGKILL");
+  server.closeAllConnections();
+  await new Promise<void>(resolve => server.close(() => resolve()));
+  await pool.end();
+}

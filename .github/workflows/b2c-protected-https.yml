@@ -1,0 +1,56 @@
+name: B2C protected HTTPS fixture
+
+on:
+  push:
+    branches: [pivot/p7-p9-recovery]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: b2c-protected-https-fixture
+  cancel-in-progress: true
+
+jobs:
+  fixture:
+    if: github.repository == 'seonghyeonist/unstandard' && !github.event.deleted && contains(github.event.head_commit.message, '[b2c-https-fixture]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    defaults:
+      run:
+        working-directory: apps/b2c
+    services:
+      pg:
+        image: postgres:17
+        env:
+          POSTGRES_USER: b2c_runner
+          POSTGRES_PASSWORD: local-fixture-only
+          POSTGRES_DB: unstandard_b2c
+        ports: [5432]
+        options: >-
+          --health-cmd "pg_isready -U b2c_runner -d unstandard_b2c"
+          --health-interval 3s --health-timeout 3s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.x
+      - name: Start a protected HTTPS fixture and verify retirement
+        env:
+          B2C_DATABASE_URL: postgresql://b2c_runner:local-fixture-only@127.0.0.1:${{ job.services.pg.ports[5432] }}/unstandard_b2c
+          B2C_MIGRATE_CONFIRM: local-b2c
+          B2C_DB_FIXTURES: disposable-loopback
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          npm ci --no-audit --no-fund
+          npm run build
+          npm run db:migrate
+          binary="$RUNNER_TEMP/cloudflared"
+          curl --fail --silent --show-error --location --proto '=https' --max-time 60 \
+            https://github.com/cloudflare/cloudflared/releases/download/2026.11.0/cloudflared-linux-amd64 \
+            --output "$binary"
+          printf '%s  %s\n' 51f7c68b57ed7269164075d7e789efce5b59355982f06392deeb037d982a51fd "$binary" | sha256sum --check --status
+          chmod 0700 "$binary"
+          B2C_CLOUDFLARED="$binary" timeout --kill-after=8s 150s node scripts/verify-protected-https.mts
