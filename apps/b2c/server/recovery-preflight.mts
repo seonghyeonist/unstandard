@@ -14,7 +14,9 @@ export type RecoveryPreflight = {
   ledgerKey: Buffer;
 };
 
-export async function prepareRecovery(input: RecoveryPreflight, dependencies = {fetch, inspectRecoveryTarget}) {
+export async function prepareRecovery(input: RecoveryPreflight, dependencies = {fetch, inspectRecoveryTarget},
+  requireBranchExpiry = false,
+) {
   const authority = new URL(input.authority);
   if (authority.protocol !== "https:" || authority.href !== authority.origin + "/" ||
       !/^[0-9a-f]{64}$/.test(input.operatorToken) || input.ledgerKey.length !== 32 ||
@@ -23,7 +25,7 @@ export async function prepareRecovery(input: RecoveryPreflight, dependencies = {
     throw new Error("invalid_recovery_preflight");
   }
   matchRecoveryUrl(input.connectionString, input.target);
-  await attestNeonRecoveryTarget(input.target, input.neonApiKey, dependencies.fetch);
+  await attestNeonRecoveryTarget(input.target, input.neonApiKey, dependencies.fetch, requireBranchExpiry);
   const response = await dependencies.fetch(new URL("/acquire", authority), {
     method: "POST",
     redirect: "error",
@@ -51,6 +53,6 @@ export async function prepareRecovery(input: RecoveryPreflight, dependencies = {
     throw new Error("recovery_record_tags_mismatch");
   }
   await dependencies.inspectRecoveryTarget(input.connectionString, input.target);
-  await attestNeonRecoveryTarget(input.target, input.neonApiKey, dependencies.fetch);
+  await attestNeonRecoveryTarget(input.target, input.neonApiKey, dependencies.fetch, requireBranchExpiry);
   return {operationId: input.operationId, orderIds};
 }

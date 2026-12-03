@@ -146,4 +146,17 @@ test("restore preflight obtains one trusted grant before probing the pinned data
       probes > 1 ? {...metadata, endpoint: {...metadata.endpoint, branch_id: "br-changed"}} : metadata)(url, options),
   }), /neon_recovery_metadata_mismatch/);
   assert.equal(probes, 2);
+  const now = Date.now();
+  const created_at = new Date(now - 60_000).toISOString();
+  const api = (provider = metadata) => metadataFetch(() => Response.json({generation: 1, checkpoint: envelope}), provider);
+  await assert.rejects(prepareRecovery(input, {inspectRecoveryTarget, fetch: api()}, true),
+    /recovery_neon_branch_expiry_invalid/);
+  const expiry = {created_at, expires_at: new Date(now + 60_000).toISOString()};
+  const expires = {...metadata, branch: {...metadata.branch, ...expiry}};
+  await prepareRecovery(input, {inspectRecoveryTarget, fetch: api(expires)}, true);
+  const extended = {...expires, branch: {...expires.branch, expires_at: new Date(now + 86_400_000).toISOString()}};
+  await assert.rejects(prepareRecovery(input, {inspectRecoveryTarget,
+    fetch: async (url, options) => api(probes > 3 ? extended : expires)(url, options)}, true),
+  /recovery_neon_branch_expiry_invalid/);
+  assert.equal(probes, 4);
 });

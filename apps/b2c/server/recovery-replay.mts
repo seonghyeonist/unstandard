@@ -1,4 +1,5 @@
 import {createHash} from "node:crypto";
+import {inArray} from "drizzle-orm";
 import {drizzle} from "drizzle-orm/node-postgres";
 import type pg from "pg";
 import * as schema from "../db/schema.mts";
@@ -57,6 +58,7 @@ async function verifyWriteFence(client: pg.Client, approval: ReplayApproval) {
 
 export async function replayOnRecoverySession(
   client: pg.Client, approval: ReplayApproval, orderIds: string[], checkAuthority: () => Promise<void>,
+  expectedRooms?: number,
 ) {
   const ids = [...orderIds].sort();
   if (ids.length !== approval.checkpoint.records ||
@@ -71,18 +73,28 @@ export async function replayOnRecoverySession(
     await verifyWriteFence(client, approval);
     await checkAuthority();
     await verifyWriteFence(client, approval);
+    if (expectedRooms !== undefined) {
+      const present = ids.length ? await tx.$count(schema.rooms, inArray(schema.rooms.orderId, ids)) : 0;
+      if (present !== expectedRooms) throw new Error("recovery_rehearsal_fixture_mismatch");
+    }
+    const scan = () => {
+      let offset = 0;
+      return verifyRelationshipReplay(tx, {list: (_, limit) => {
+        const batch = ids.slice(offset, offset + limit);
+        offset += batch.length;
+        return batch;
+      }});
+    };
+    if (expectedRooms === 0 && (await scan()).remaining !== 0) {
+      throw new Error("recovery_rehearsal_repeat_would_change_data");
+    }
     const now = new Date();
     let purgedRooms = 0;
     let offset = 0;
     for (; offset < ids.length; offset += 100) {
       purgedRooms += await eraseRelationships(tx, ids.slice(offset, offset + 100), now);
     }
-    offset = 0;
-    const verified = await verifyRelationshipReplay(tx, {list: (_, limit) => {
-      const batch = ids.slice(offset, offset + limit);
-      offset += batch.length;
-      return batch;
-    }});
+    const verified = await scan();
     if (verified.remaining || verified.records !== ids.length) throw new Error("recovery_replay_verification_failed");
     await checkAuthority();
     await verifyWriteFence(client, approval);
@@ -90,25 +102,46 @@ export async function replayOnRecoverySession(
   });
 }
 
+// Acquire the authority only once. The repeat proof gets a fresh transaction
+// and rechecks the same durable grant through the same pinned client.
+export async function rehearseOnRecoverySession(
+  client: pg.Client, approval: ReplayApproval, orderIds: string[], checkAuthority: () => Promise<void>,
+) {
+  const restoredRooms = approval.checkpoint.records;
+  if (!restoredRooms) throw new Error("recovery_rehearsal_fixture_mismatch");
+  const replay = await replayOnRecoverySession(client, approval, orderIds, checkAuthority, restoredRooms);
+  const firstCommittedAtUtc = new Date().toISOString();
+  const repeated = await replayOnRecoverySession(client, approval, orderIds, checkAuthority, 0);
+  if (replay.purgedRooms !== restoredRooms || repeated.purgedRooms !== 0) {
+    throw new Error("recovery_rehearsal_replay_mismatch");
+  }
+  return {...replay, restoredRooms, firstCommittedAtUtc, repeatedPurgedRooms: repeated.purgedRooms,
+    repeatCommittedAtUtc: new Date().toISOString()};
+}
+
 export async function replayNeonRecovery(
   input: RecoveryPreflight & Pick<ReplayApproval, "revision" | "migration" | "fencingToken">,
   executingRevision: string,
+  rehearsal = false,
 ) {
   if (!/^[0-9a-f]{40}$/.test(executingRevision) || input.revision !== executingRevision ||
       !/^[0-9a-f]{64}$/.test(input.migration) || !/^[0-9a-f]{64}$/.test(input.fencingToken)) {
     throw new Error("recovery_revision_or_fence_invalid");
   }
+  if (rehearsal && input.checkpoint.records !== 104) throw new Error("recovery_rehearsal_fixture_mismatch");
   const approved = {...input, target: {...input.target}, checkpoint: {...input.checkpoint},
     ledgerKey: Buffer.from(input.ledgerKey)};
   const client = recoveryClient(approved.connectionString, approved.target);
   client.on("error", () => console.error("recovery_connection_lost"));
   try {
+    const replayStartedAtUtc = new Date().toISOString();
     const replay = await prepareRecovery(approved, {fetch, inspectRecoveryTarget: async () => {
       await client.connect();
       await verifyRecoveryConnection(client, approved.target);
-    }});
+    }}, rehearsal);
+    const preflightCompletedAtUtc = new Date().toISOString();
     const checkAuthority = async () => {
-      await attestNeonRecoveryTarget(approved.target, approved.neonApiKey, fetch);
+      await attestNeonRecoveryTarget(approved.target, approved.neonApiKey, fetch, rehearsal);
       const response = await fetch(new URL("/check", approved.authority), {
         method: "POST", redirect: "error", signal: AbortSignal.timeout(10_000),
         headers: {authorization: "Bearer " + approved.operatorToken, "content-type": "application/json"},
@@ -120,7 +153,9 @@ export async function replayNeonRecovery(
     };
     // Keep the database quarantined and the authority operation held after both
     // success and failure. Independent verification decides when to reopen access.
-    return await replayOnRecoverySession(client, approved, replay.orderIds, checkAuthority);
+    if (!rehearsal) return await replayOnRecoverySession(client, approved, replay.orderIds, checkAuthority);
+    const result = await rehearseOnRecoverySession(client, approved, replay.orderIds, checkAuthority);
+    return {...result, replayStartedAtUtc, preflightCompletedAtUtc};
   } finally {
     await client.end();
   }

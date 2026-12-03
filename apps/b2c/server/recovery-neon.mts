@@ -8,7 +8,9 @@ export type NeonRecoveryTarget = RecoveryTarget & {
   endpointId: string;
 };
 
-export async function attestNeonRecoveryTarget(target: NeonRecoveryTarget, apiKey: string, request: typeof fetch) {
+export async function attestNeonRecoveryTarget(target: NeonRecoveryTarget, apiKey: string, request: typeof fetch,
+  requireBranchExpiry = false,
+) {
   if (!/^[A-Za-z0-9._~-]{16,512}$/.test(apiKey) ||
       !/^org-[a-z0-9-]{1,56}$/.test(target.organizationId) || !/^[a-z0-9-]{1,60}$/.test(target.projectId) ||
       !/^br-[a-z0-9-]{1,57}$/.test(target.branchId) || !/^br-[a-z0-9-]{1,57}$/.test(target.parentBranchId) ||
@@ -45,5 +47,12 @@ export async function attestNeonRecoveryTarget(target: NeonRecoveryTarget, apiKe
       endpoint.branch_id !== target.branchId || endpoint.host !== target.host || endpoint.type !== "read_write" ||
       endpoint.disabled !== false) {
     throw new Error("neon_recovery_metadata_mismatch");
+  }
+  if (requireBranchExpiry) {
+    const created = typeof branch.created_at === "string" ? Date.parse(branch.created_at) : NaN;
+    const expires = typeof branch.expires_at === "string" ? Date.parse(branch.expires_at) : NaN;
+    if (!(created <= Date.now() && expires > Date.now() && expires - created <= 86_400_000)) {
+      throw new Error("recovery_neon_branch_expiry_invalid");
+    }
   }
 }
