@@ -58,15 +58,46 @@ function tunnelOrigin(child: ChildProcess) {
         resolve(new URL(url).origin);
       }
     }
-    function stopped() {
-      clearTimeout(timer);
-      reject(new Error("protected_https_client_stopped"));
-    }
     child.stdout?.on("data", parse);
     child.stderr?.on("data", parse);
-    child.once("error", stopped);
-    child.once("exit", stopped);
+    child.once("error", () => {
+      clearTimeout(timer);
+      reject(new Error("protected_https_client_launch_failed"));
+    });
+    child.once("close", (code) => {
+      clearTimeout(timer);
+      const httpStatus = recent.match(/(?:status(?:_code)?[ :=]+|error code[ :=]+)([45][0-9]{2})/i)?.[1];
+      const reason = /lookup |network is unreachable|no such host/i.test(recent) ? "network" :
+        /rate.limit|too many requests/i.test(recent) ? "rate_limit" :
+        /failed to request quick Tunnel|failed to unmarshal quick Tunnel/i.test(recent) ? "quick_tunnel_request" :
+        /context deadline exceeded|timed? out|timeout/i.test(recent) ? "timeout" : "unclassified";
+      reject(new Error("protected_https_client_stopped:" + reason + ":exit=" + code + (httpStatus ? ":http=" + httpStatus : "")));
+    });
   });
+}
+
+function probe(origin: string, path: string, authorized = false, method = "GET") {
+  return fetch(origin + path, {method, redirect: "error", signal: AbortSignal.timeout(4_000),
+    headers: authorized ? {authorization: auth} : {}});
+}
+
+async function verifyIngress(origin: string) {
+  const rejected = await probe(origin, "/readyz");
+  assert.equal(rejected.status, 401);
+  assert.equal(rejected.headers.get("www-authenticate"), sandboxAuthChallenge);
+  await rejected.body?.cancel();
+  for (const path of pages) {
+    const denied = await probe(origin, path);
+    assert.equal(denied.status, 401);
+    await denied.body?.cancel();
+    const page = await probe(origin, path, true);
+    assert.equal(page.status, 200);
+    assert.match(page.headers.get("cache-control") ?? "", /no-store/);
+    const content = await page.text();
+    if (path === "/?sample=1&lang=ko") assert.match(content, /<html lang="ko">/);
+  }
+  assert.equal((await probe(origin, "/api/b2c/webhooks/polar", true, "POST")).status, 405);
+  assert.equal((await probe(origin, "/api/b2c/me/ai", true)).status, 404);
 }
 
 let tunnel: ChildProcess | undefined;
@@ -76,42 +107,29 @@ try {
   await once(server, "listening");
   const address = server.address();
   assert.ok(address && typeof address === "object");
+  const localOrigin = "http://127.0.0.1:" + address.port;
+  await verifyIngress(localOrigin);
+  console.info(JSON.stringify({revision, ingress: "loopback", protectedPages: pages.length, writesBlocked: true}));
   tunnel = spawn(clientPath, ["tunnel", "--no-autoupdate", "--protocol", "http2",
-    "--url", "http://127.0.0.1:" + address.port], {stdio: ["ignore", "pipe", "pipe"]});
+    "--url", localOrigin], {stdio: ["ignore", "pipe", "pipe"]});
   const origin = await tunnelOrigin(tunnel);
-  const probe = (path: string, authorized = false, method = "GET") =>
-    fetch(origin + path, {method, redirect: "error", signal: AbortSignal.timeout(4_000),
-      headers: authorized ? {authorization: auth} : {}});
   let ready = false;
+  let lastStatus: number | undefined;
   for (let n = 0; n < 18 && !ready; n++) {
-    const response = await probe("/readyz", true).catch(() => null);
+    const response = await probe(origin, "/readyz", true).catch(() => null);
+    lastStatus = response?.status;
     ready = response?.status === 204 && response.headers.get("x-b2c-revision") === revision;
     await response?.body?.cancel();
     if (!ready) await delay(2000);
   }
-  assert.ok(ready, "protected_https_rehearsal_not_ready");
-  const rejected = await probe("/readyz");
-  assert.equal(rejected.status, 401);
-  assert.equal(rejected.headers.get("www-authenticate"), sandboxAuthChallenge);
-  await rejected.body?.cancel();
-  for (const path of pages) {
-    const denied = await probe(path);
-    assert.equal(denied.status, 401);
-    await denied.body?.cancel();
-    const page = await probe(path, true);
-    assert.equal(page.status, 200);
-    assert.match(page.headers.get("cache-control") ?? "", /no-store/);
-    const content = await page.text();
-    if (path === "/?sample=1&lang=ko") assert.match(content, /<html lang="ko">/);
-  }
-  assert.equal((await probe("/api/b2c/webhooks/polar", true, "POST")).status, 405);
-  assert.equal((await probe("/api/b2c/me/ai", true)).status, 404);
+  assert.ok(ready, "protected_https_rehearsal_not_ready:" + (lastStatus ?? "network"));
+  await verifyIngress(origin);
   const stopped = once(tunnel, "exit", {signal: AbortSignal.timeout(5000)});
   tunnel.kill("SIGTERM");
   await stopped;
   let closed = false;
   for (let n = 0; n < 6 && !closed; n++) {
-    const response = await probe("/readyz", true).catch(() => null);
+    const response = await probe(origin, "/readyz", true).catch(() => null);
     closed = response !== null && [404, 502, 503, 530].includes(response.status);
     await response?.body?.cancel();
     if (!closed) await delay(1500);
