@@ -3,7 +3,7 @@ import {recoveryRecordTags, verifySealedDeletionLedger, type Checkpoint, type Pu
 import {attestNeonRecoveryTarget, type NeonRecoveryTarget} from "./recovery-neon.mts";
 import {inspectRecoveryTarget, matchRecoveryUrl} from "./recovery-target.mts";
 
-type RecoveryPreflight = {
+export type RecoveryPreflight = {
   authority: string;
   operatorToken: string;
   operationId: string;

@@ -55,6 +55,10 @@ test("external authority serializes operations, retains crashed holders, and rej
   assert.equal((await request("acquire", maintainer, randomUUID(), {generation: 1, receiptHash})).status, 409);
   assert.equal((await request("release", maintainer, holder)).status, 409);
   assert.equal((await request("release", operator, holder)).status, 400);
+  const fence = {generation: 1, phase: "locked", sha256: payload.sha256, receiptHash};
+  assert.equal((await request("check", operator, holder, fence)).status, 200);
+  assert.equal((await request("check", operator, holder, {...fence, receiptHash: "f".repeat(64)})).status, 409);
+  assert.equal((await request("check", operator, holder, {...fence, phase: "verifying"})).status, 409);
   const transition = (id, expectedPhase, phase, generation = 1, sha256 = payload.sha256) =>
     request("transition", operator, id, {generation, sha256, expectedPhase, phase});
   assert.equal((await request("release", operator, holder, {disposition: "verified"})).status, 409);

@@ -1,0 +1,127 @@
+import {createHash} from "node:crypto";
+import {drizzle} from "drizzle-orm/node-postgres";
+import type pg from "pg";
+import * as schema from "../db/schema.mts";
+import {attestNeonRecoveryTarget} from "./recovery-neon.mts";
+import {prepareRecovery, type RecoveryPreflight} from "./recovery-preflight.mts";
+import {recoveryClient, verifyRecoveryConnection} from "./recovery-target.mts";
+import {eraseRelationships, verifyRelationshipReplay} from "./relationship-retention.mts";
+
+type ReplayApproval = Omit<RecoveryPreflight, "connectionString" | "neonApiKey" | "operatorToken" | "ledgerKey"> & {
+  revision: string;
+  migration: string;
+  fencingToken: string;
+};
+
+export function recoveryApprovalHash(input: ReplayApproval) {
+  const {target, checkpoint} = input;
+  return createHash("sha256").update(JSON.stringify([
+    input.authority, target.organizationId, target.projectId, target.branchId,
+    target.parentBranchId, target.endpointId, target.host, target.port, target.database,
+    target.role, target.lineage, target.targetId, checkpoint.generation, checkpoint.sha256,
+    checkpoint.receiptHash, checkpoint.records, input.operationId, input.fencingToken,
+    input.revision, input.migration,
+  ])).digest("hex");
+}
+
+async function verifyWriteFence(client: pg.Client, approval: ReplayApproval) {
+  await verifyRecoveryConnection(client, approval.target);
+  await client.query("select pg_stat_clear_snapshot()");
+  const {rows: [state]} = await client.query(`
+    select exists (
+      select 1 from b2c_recovery.replay_approval
+      where singleton and approval_hash = $1 and expires_at > clock_timestamp()
+    ) and not has_table_privilege('b2c_recovery.replay_approval', 'INSERT,UPDATE,DELETE,TRUNCATE')
+      and not has_any_column_privilege('b2c_recovery.replay_approval', 'INSERT,UPDATE')
+      and not pg_has_role((select relowner from pg_class
+        where oid = 'b2c_recovery.replay_approval'::regclass), 'MEMBER')
+      and not has_table_privilege('b2c.orders', 'INSERT,UPDATE,DELETE,TRUNCATE')
+      and not has_any_column_privilege('b2c.orders', 'INSERT,UPDATE')
+      and not has_table_privilege('b2c.payment_events', 'INSERT,UPDATE,DELETE,TRUNCATE')
+      and not has_any_column_privilege('b2c.payment_events', 'INSERT,UPDATE') as approved,
+    not exists (
+      select 1 from pg_roles
+      where rolcanlogin and not rolsuper and rolname <> session_user
+        and has_database_privilege(oid, current_database(), 'CONNECT')
+    ) and not exists (
+      select 1 from pg_stat_activity
+      where datname = current_database() and pid <> pg_backend_pid()
+    ) and not exists (select 1 from pg_prepared_xacts where database = current_database()) as isolated,
+    (select hash from b2c_migration.__drizzle_migrations order by created_at desc, id desc limit 1) as migration
+  `, [recoveryApprovalHash(approval)]);
+  if (state?.approved !== true || state.migration !== approval.migration) {
+    throw new Error("recovery_write_approval_mismatch");
+  }
+  if (state.isolated !== true) throw new Error("recovery_writers_still_connected_or_authorized");
+}
+
+export async function replayOnRecoverySession(
+  client: pg.Client, approval: ReplayApproval, orderIds: string[], checkAuthority: () => Promise<void>,
+) {
+  const ids = [...orderIds].sort();
+  if (ids.length !== approval.checkpoint.records ||
+      ids.some((id, i) => !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id) || id === ids[i - 1])) {
+    throw new Error("recovery_replay_invalid_records");
+  }
+  return drizzle(client, {schema}).transaction(async (tx) => {
+    await client.query("set local idle_in_transaction_session_timeout = '30s'");
+    await client.query("set local lock_timeout = '2s'");
+    const {rows: [lock]} = await client.query("select pg_try_advisory_xact_lock(1848910, 481) as held");
+    if (!lock.held) throw new Error("recovery_write_in_progress");
+    await verifyWriteFence(client, approval);
+    await checkAuthority();
+    await verifyWriteFence(client, approval);
+    const now = new Date();
+    let purgedRooms = 0;
+    let offset = 0;
+    for (; offset < ids.length; offset += 100) {
+      purgedRooms += await eraseRelationships(tx, ids.slice(offset, offset + 100), now);
+    }
+    offset = 0;
+    const verified = await verifyRelationshipReplay(tx, {list: (_, limit) => {
+      const batch = ids.slice(offset, offset + limit);
+      offset += batch.length;
+      return batch;
+    }});
+    if (verified.remaining || verified.records !== ids.length) throw new Error("recovery_replay_verification_failed");
+    await checkAuthority();
+    await verifyWriteFence(client, approval);
+    return {...verified, purgedRooms};
+  });
+}
+
+export async function replayNeonRecovery(
+  input: RecoveryPreflight & Pick<ReplayApproval, "revision" | "migration" | "fencingToken">,
+  executingRevision: string,
+) {
+  if (!/^[0-9a-f]{40}$/.test(executingRevision) || input.revision !== executingRevision ||
+      !/^[0-9a-f]{64}$/.test(input.migration) || !/^[0-9a-f]{64}$/.test(input.fencingToken)) {
+    throw new Error("recovery_revision_or_fence_invalid");
+  }
+  const approved = {...input, target: {...input.target}, checkpoint: {...input.checkpoint},
+    ledgerKey: Buffer.from(input.ledgerKey)};
+  const client = recoveryClient(approved.connectionString, approved.target);
+  client.on("error", () => console.error("recovery_connection_lost"));
+  try {
+    const replay = await prepareRecovery(approved, {fetch, inspectRecoveryTarget: async () => {
+      await client.connect();
+      await verifyRecoveryConnection(client, approved.target);
+    }});
+    const checkAuthority = async () => {
+      await attestNeonRecoveryTarget(approved.target, approved.neonApiKey, fetch);
+      const response = await fetch(new URL("/check", approved.authority), {
+        method: "POST", redirect: "error", signal: AbortSignal.timeout(10_000),
+        headers: {authorization: "Bearer " + approved.operatorToken, "content-type": "application/json"},
+        body: JSON.stringify({operationId: replay.operationId, lineage: approved.target.lineage,
+          phase: "locked", generation: approved.checkpoint.generation, sha256: approved.checkpoint.sha256,
+          receiptHash: approved.checkpoint.receiptHash}),
+      });
+      if (response.status !== 200) throw new Error("recovery_authority_fence_lost");
+    };
+    // Keep the database quarantined and the authority operation held after both
+    // success and failure. Independent verification decides when to reopen access.
+    return await replayOnRecoverySession(client, approved, replay.orderIds, checkAuthority);
+  } finally {
+    await client.end();
+  }
+}

@@ -60,7 +60,7 @@ export async function handleRecoveryRequest(storage, env, request) {
   const operator = matchesToken(header, env.RECOVERY_OPERATOR_TOKEN);
   const maintainer = matchesToken(header, env.RECOVERY_MAINTENANCE_TOKEN);
   if (!operator && !maintainer) return response(401, {error: "unauthorized"});
-  if (request.method !== "POST" || !["/acquire", "/publish", "/transition", "/release"].includes(action)) {
+  if (request.method !== "POST" || !["/acquire", "/publish", "/check", "/transition", "/release"].includes(action)) {
     return response(404, {error: "unknown_operation"});
   }
   const body = await parseBody(request);
@@ -101,6 +101,12 @@ export async function handleRecoveryRequest(storage, env, request) {
       return [200, {generation, checkpoint: operator ? head : undefined}];
     }
     if (!ownsLock) return [409, {error: "operation_not_held"}];
+    if (action === "/check") {
+      if (!operator || lock.phase !== body.phase || lock.generation !== generation ||
+          body.generation !== generation || head?.receiptHash !== body.receiptHash ||
+          head?.sha256 !== body.sha256) return [409, {error: "restore_checkpoint_changed"}];
+      return [200, {generation, phase: lock.phase}];
+    }
     if (action === "/transition") {
       if (!operator || body.generation !== generation || lock.generation !== generation ||
           !head || body.sha256 !== head.sha256) {

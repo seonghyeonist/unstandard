@@ -14,7 +14,7 @@ function eligible(now: Date) {
          or r.expires_at <= ${stamp}::timestamptz or o.paid_at <= ${paidCutoff}::timestamptz`;
 }
 
-async function eraseRelationships(tx: Transaction, orderIds: string[], now: Date) {
+export async function eraseRelationships(tx: Transaction, orderIds: string[], now: Date) {
   if (!orderIds.length) return 0;
   await tx.update(jobs).set({payload: null, finishedAt: sql`coalesce(${jobs.finishedAt}, ${now.toISOString()}::timestamptz)`, leaseUntil: null})
     .where(and(inArray(jobs.orderId, orderIds), inArray(jobs.kind, relationshipJobs),
@@ -66,7 +66,7 @@ export async function replayRelationshipDeletions(db: Database, log: Pick<Relati
   }
 }
 
-export async function verifyRelationshipReplay(db: Database, log: Pick<RelationshipDeletionLog, "list">) {
+export async function verifyRelationshipReplay(db: Pick<Database, "execute">, log: Pick<RelationshipDeletionLog, "list">) {
   let after = "";
   let records = 0;
   let remaining = 0;

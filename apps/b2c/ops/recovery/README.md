@@ -8,6 +8,7 @@ This deployment declaration belongs to a dedicated Cloudflare account or adminis
 | POST /publish | maintenance | generation, records, sha256, encryptedLedger, recordTags | The request generation is the held generation. The envelope from `sealLocalDeletionLedger` is sealed for generation + 1. A retry within the held operation must reuse its exact encrypted payload and tags. The response includes the committed receipt hash. |
 | POST /release | maintenance | none | Requires publication beyond the acquisition generation. |
 | POST /acquire | operator | generation, receiptHash | Atomically reserves restore and returns the checkpoint only once. |
+| POST /check | operator | generation, sha256, receiptHash, phase | Read-only check of the current held operation and receipt. |
 | POST /transition | operator | generation, sha256, expectedPhase, phase | Changes the active phase only when the current phase and pinned checkpoint match. |
 | POST /release | operator | disposition verified or aborted | Verified requires the verified phase. Abort is restricted to locked or quarantined operations. |
 
