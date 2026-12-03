@@ -18,7 +18,7 @@ if (!database.local || process.env.B2C_DB_FIXTURES !== "disposable-loopback" ||
 
 const secret = randomBytes(32).toString("hex");
 const auth = "Basic " + Buffer.from("b2c:" + secret).toString("base64");
-const pages = ["/", "/?sample=1&lang=ko", "/checkout", "/card", "/invite", "/pair"];
+const pages = ["/", "/?sample=1&lang=ko", "/card", "/invite", "/pair"];
 const {pool, handler} = createRuntime({
   NODE_ENV: "production", B2C_AI_ENABLED: "false",
   B2C_ORIGIN: "http://127.0.0.1", B2C_DATABASE_URL: database.value,
@@ -97,6 +97,7 @@ async function verifyIngress(origin: string) {
     if (path === "/?sample=1&lang=ko") assert.match(content, /<html lang="ko">/);
   }
   assert.equal((await probe(origin, "/api/b2c/webhooks/polar", true, "POST")).status, 405);
+  assert.equal((await probe(origin, "/checkout", true)).status, 404);
   assert.equal((await probe(origin, "/api/b2c/me/ai", true)).status, 404);
 }
 
