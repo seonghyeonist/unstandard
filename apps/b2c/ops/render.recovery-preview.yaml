@@ -7,8 +7,6 @@ services:
     plan: free
     region: ohio
     autoDeployTrigger: "off"
-    previews:
-      generation: "off"
     dockerContext: apps/b2c
     dockerfilePath: apps/b2c/Dockerfile
     healthCheckPath: /healthz
