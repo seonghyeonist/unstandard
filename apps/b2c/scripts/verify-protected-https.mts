@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
-import {spawn, type ChildProcess} from "node:child_process";
+import {execFileSync, spawn, type ChildProcess} from "node:child_process";
 import {randomBytes} from "node:crypto";
 import {once} from "node:events";
+import {mkdtempSync, rmSync, writeFileSync} from "node:fs";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
 import {createServer} from "node:http";
 import {setTimeout as delay} from "node:timers/promises";
 import {databaseTarget} from "../db/client.mts";
@@ -10,10 +13,10 @@ import {hasSandboxAccess, sandboxAuthChallenge} from "../server/sandbox-access.m
 
 const database = databaseTarget();
 const revision = process.env.GITHUB_SHA ?? "";
-const pinggyHosts = process.env.B2C_PINGGY_KNOWN_HOSTS;
+const pinggy = process.env.B2C_PINGGY_FREE === "1";
 const clientPath = process.env.B2C_CLOUDFLARED;
 if (!database.local || process.env.B2C_DB_FIXTURES !== "disposable-loopback" ||
-    (!clientPath && !pinggyHosts) || !/^[0-9a-f]{40}$/.test(revision)) {
+    (!clientPath && !pinggy) || !/^[0-9a-f]{40}$/.test(revision)) {
   throw new Error("Protected HTTPS verification requires an isolated PostgreSQL fixture and a pinned revision");
 }
 
@@ -54,7 +57,7 @@ function tunnelOrigin(child: ChildProcess) {
     const timer = setTimeout(() => reject(new Error("protected_https_url_unavailable")), 30_000);
     function parse(chunk: Buffer) {
       recent = (recent + chunk.toString("utf8")).slice(-8192);
-      const url = pinggyHosts ? recent.match(/https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)*\.pinggy-free\.link\b/i)?.[0] : recent.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com\b/i)?.[0];
+      const url = pinggy ? recent.match(/https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)*\.pinggy-free\.link\b/i)?.[0] : recent.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com\b/i)?.[0];
       if (url) {
         clearTimeout(timer);
         resolve(new URL(url).origin);
@@ -103,6 +106,25 @@ async function verifyIngress(origin: string) {
   assert.equal((await probe(origin, "/api/b2c/me/ai", true)).status, 404);
 }
 
+function verifyPinggyKey(directory: string) {
+  let keys: string[];
+  try {
+    const scanned = execFileSync("ssh-keyscan", ["-T", "8", "-t", "rsa", "-p", "443", "free.pinggy.io"],
+      {encoding: "utf8", timeout: 12_000, stdio: ["ignore", "pipe", "inherit"]});
+    keys = [...new Set(scanned.trim().split("\n").filter(Boolean))];
+  } catch {
+    throw new Error("protected_https_provider_host_key_unavailable");
+  }
+  assert.equal(keys.length, 1, "protected_https_provider_expected_one_host_key");
+  const path = join(directory, "known_hosts");
+  writeFileSync(path, keys[0] + "\n", {mode: 0o600, flag: "wx"});
+  const fingerprint = execFileSync("ssh-keygen", ["-lf", path, "-E", "sha256"], {encoding: "utf8"}).trim().split(/\s+/)[1];
+  assert.equal(fingerprint, "SHA256:nFd5rfJMGuZXvfeRzJ/BtT3TfksAxTWMajcrHRcI7AM",
+    "protected_https_provider_host_key_mismatch");
+  return path;
+}
+
+let keyDirectory: string | undefined;
 let tunnel: ChildProcess | undefined;
 let externalOrigin: string | undefined;
 let passed = false;
@@ -115,10 +137,11 @@ try {
   const localOrigin = "http://127.0.0.1:" + address.port;
   await verifyIngress(localOrigin);
   console.info(JSON.stringify({revision, ingress: "loopback", protectedPages: pages.length, writesBlocked: true}));
-  tunnel = pinggyHosts ? spawn("ssh", ["-F", "/dev/null", "-T", "-p", "443", "-o", "BatchMode=yes",
+  if (pinggy) keyDirectory = mkdtempSync(join(tmpdir(), "b2c-pinggy-"));
+  tunnel = keyDirectory ? spawn("ssh", ["-F", "/dev/null", "-T", "-p", "443", "-o", "BatchMode=yes",
     "-o", "PreferredAuthentications=none", "-o", "ForwardAgent=no", "-o", "ConnectTimeout=10",
     "-o", "StrictHostKeyChecking=yes", "-o", "GlobalKnownHostsFile=/dev/null",
-    "-o", "UserKnownHostsFile=" + pinggyHosts, "-o", "ExitOnForwardFailure=yes",
+    "-o", "UserKnownHostsFile=" + verifyPinggyKey(keyDirectory), "-o", "ExitOnForwardFailure=yes",
     "-R", "0:127.0.0.1:" + address.port, "http@free.pinggy.io", "x:https"],
   {stdio: ["ignore", "pipe", "pipe"]}) : spawn(clientPath!, ["tunnel", "--no-autoupdate", "--protocol", "http2",
     "--url", localOrigin], {stdio: ["ignore", "pipe", "pipe"]});
@@ -149,6 +172,7 @@ try {
     }
   } finally {
     if (tunnel?.exitCode === null && tunnel.signalCode === null) tunnel.kill("SIGKILL");
+    if (keyDirectory) rmSync(keyDirectory, {recursive: true, force: true});
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
     await pool.end();
@@ -161,7 +185,7 @@ try {
         await response?.body?.cancel();
         if (!retiredStatus) await delay(1500);
       }
-      console.info(JSON.stringify({revision, ingress: pinggyHosts ? "pinggy-free" : "cloudflare-quick-tunnel",
+      console.info(JSON.stringify({revision, ingress: pinggy ? "pinggy-free" : "cloudflare-quick-tunnel",
         host: new URL(externalOrigin).hostname, externalChecksPassed: passed, retiredStatus,
         checkedAtUtc: new Date().toISOString()}));
       assert.ok(retiredStatus, "protected_https_retirement_not_confirmed");

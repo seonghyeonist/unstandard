@@ -47,8 +47,4 @@ jobs:
           npm ci --no-audit --no-fund
           npm run build
           npm run db:migrate
-          known_hosts="$RUNNER_TEMP/b2c-pinggy-host"
-          ssh-keyscan -T 8 -t rsa -p 443 free.pinggy.io 2>/dev/null | sort -u > "$known_hosts"
-          test "$(wc -l < "$known_hosts")" -eq 1
-          test "$(ssh-keygen -lf "$known_hosts" -E sha256 | awk '{print $2}')" = 'SHA256:nFd5rfJMGuZXvfeRzJ/BtT3TfksAxTWMajcrHRcI7AM'
-          B2C_PINGGY_KNOWN_HOSTS="$known_hosts" timeout --kill-after=8s 150s node scripts/verify-protected-https.mts
+          B2C_PINGGY_FREE=1 timeout --kill-after=8s 150s node scripts/verify-protected-https.mts
