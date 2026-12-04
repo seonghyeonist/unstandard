@@ -60,15 +60,25 @@ test("external authority serializes operations, retains crashed holders, and rej
   assert.equal((await request("check", operator, holder, {...fence, receiptHash: "f".repeat(64)})).status, 409);
   assert.equal((await request("check", operator, holder, {...fence, phase: "verifying"})).status, 409);
   const transition = (id, expectedPhase, phase, generation = 1, sha256 = payload.sha256) =>
-    request("transition", operator, id, {generation, sha256, expectedPhase, phase});
+    request("transition", operator, id, {generation, sha256, receiptHash, expectedPhase, phase});
   assert.equal((await request("release", operator, holder, {disposition: "verified"})).status, 409);
   assert.equal((await transition(holder, "locked", "verified")).status, 409);
+  assert.equal((await request("transition", operator, holder,
+    {...fence, expectedPhase: "locked", phase: "restoring", receiptHash: "f".repeat(64)})).status, 409);
   assert.equal((await transition(holder, "locked", "restoring", 0)).status, 409);
   assert.equal((await transition(holder, "locked", "restoring", 1, "c".repeat(64))).status, 409);
   const starts = await Promise.all([0, 1].map(() => transition(holder, "locked", "restoring")));
   assert.deepEqual(starts.map(({status}) => status).sort(), [200, 409]);
   assert.equal((await request("release", operator, holder, {disposition: "aborted"})).status, 409);
-  assert.equal((await transition(holder, "restoring", "replaying")).status, 200);
+  const held = await request("check", operator, holder, {...fence, phase: "restoring"});
+  assert.deepEqual(held.body, {generation: 1, phase: "restoring",
+    checkpoint: contenders.find(({status}) => status === 200).body.checkpoint});
+  const replays = await Promise.all([0, 1].map(() => transition(holder, "restoring", "replaying")));
+  assert.deepEqual(replays.map(({status}) => status).sort(), [200, 409]);
+  assert.equal((await request("check", operator, holder, {...fence, phase: "restoring"})).status, 409);
+  assert.deepEqual((await request("check", operator, holder, {...fence, phase: "replaying"})).body,
+    {generation: 1, phase: "replaying"});
+  assert.equal((await request("release", operator, holder, {disposition: "aborted"})).status, 409);
   assert.equal((await transition(holder, "replaying", "verifying")).status, 200);
   assert.equal((await transition(holder, "verifying", "verified")).status, 200);
   assert.equal((await request("release", operator, holder, {disposition: "verified"})).status, 200);

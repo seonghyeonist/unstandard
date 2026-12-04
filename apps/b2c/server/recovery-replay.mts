@@ -153,7 +153,8 @@ export async function replayNeonRecovery(
     throw new Error("recovery_revision_or_fence_invalid");
   }
   if (rehearsal && input.checkpoint.records !== 104) throw new Error("recovery_rehearsal_fixture_mismatch");
-  const approved = {...input, target: {...input.target}, checkpoint: {...input.checkpoint},
+  const approved = {...input, target: {...input.target,
+    rehearsal: input.target.rehearsal && {...input.target.rehearsal}}, checkpoint: {...input.checkpoint},
     ledgerKey: Buffer.from(input.ledgerKey)};
   const client = recoveryClient(approved.connectionString, approved.target);
   client.on("error", () => console.error("recovery_connection_lost"));
@@ -162,24 +163,36 @@ export async function replayNeonRecovery(
     const replay = await prepareRecovery(approved, {fetch, inspectRecoveryTarget: async () => {
       await client.connect();
       await verifyRecoveryConnection(client, approved.target);
-    }}, rehearsal);
+    }}, rehearsal, true);
     const preflightCompletedAtUtc = new Date().toISOString();
-    const checkAuthority = async () => {
-      await attestNeonRecoveryTarget(approved.target, approved.neonApiKey, fetch, rehearsal);
-      const response = await fetch(new URL("/check", approved.authority), {
+    async function authority(path: "/check" | "/transition", fields: {phase: string; expectedPhase?: string}) {
+      const response = await fetch(new URL(path, approved.authority), {
         method: "POST", redirect: "error", signal: AbortSignal.timeout(10_000),
         headers: {authorization: "Bearer " + approved.operatorToken, "content-type": "application/json"},
         body: JSON.stringify({operationId: replay.operationId, lineage: approved.target.lineage,
-          phase: "locked", generation: approved.checkpoint.generation, sha256: approved.checkpoint.sha256,
-          receiptHash: approved.checkpoint.receiptHash}),
+          generation: approved.checkpoint.generation, sha256: approved.checkpoint.sha256,
+          receiptHash: approved.checkpoint.receiptHash, ...fields}),
       });
-      if (response.status !== 200) throw new Error("recovery_authority_fence_lost");
+      if (response.status !== 200) {
+        throw new Error(path === "/check" ? "recovery_authority_fence_lost" : "recovery_authority_transition_refused");
+      }
+      const state = await response.json();
+      if (state.generation !== approved.checkpoint.generation || state.phase !== fields.phase) {
+        throw new Error("recovery_authority_state_mismatch");
+      }
+    }
+    // Atomic transition admits a single runner, even if several read the same grant.
+    await authority("/transition", {expectedPhase: "restoring", phase: "replaying"});
+    const checkAuthority = async () => {
+      await attestNeonRecoveryTarget(approved.target, approved.neonApiKey, fetch, rehearsal);
+      await authority("/check", {phase: "replaying"});
     };
-    // Keep the database quarantined and the authority operation held after both
-    // success and failure. Independent verification decides when to reopen access.
-    if (!rehearsal) return await replayOnRecoverySession(client, approved, replay.orderIds, checkAuthority);
-    const result = await rehearseOnRecoverySession(client, approved, replay.orderIds, checkAuthority);
-    return {...result, restorePointUtc: approved.target.rehearsal!.restorePointUtc, replayStartedAtUtc, preflightCompletedAtUtc};
+    const result = rehearsal ? await rehearseOnRecoverySession(client, approved, replay.orderIds, checkAuthority)
+      : await replayOnRecoverySession(client, approved, replay.orderIds, checkAuthority);
+    // A failed or ambiguous transition leaves quarantine and ownership to the operator.
+    await authority("/transition", {expectedPhase: "replaying", phase: "verifying"});
+    return rehearsal ? {...result, restorePointUtc: approved.target.rehearsal!.restorePointUtc,
+      replayStartedAtUtc, preflightCompletedAtUtc} : result;
   } finally {
     await client.end();
   }

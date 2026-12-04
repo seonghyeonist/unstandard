@@ -172,4 +172,21 @@ test("restore preflight obtains one trusted grant before probing the pinned data
     fetch: async (url, options) => api(probes > 3 ? extended : expires)(url, options)}, true),
   /recovery_neon_branch_expiry_invalid/);
   assert.equal(probes, 4);
+  const restoring = (phase: string) => ({
+    inspectRecoveryTarget,
+    fetch: metadataFetch(() => Response.json({generation: 1, phase, checkpoint: envelope}), expires),
+  });
+  await assert.rejects(prepareRecovery(input, restoring("locked"), true, true),
+    /recovery_authority_checkpoint_mismatch/);
+  assert.equal(probes, 4);
+  const held = restoring("restoring");
+  await prepareRecovery(input, {...held, fetch: async (url, init) => {
+    if (new URL(String(url)).hostname === "authority.example.com") {
+      assert.equal(new URL(String(url)).pathname, "/check");
+      assert.deepEqual(JSON.parse(String(init?.body)), {operationId: input.operationId,
+        lineage, generation: 1, receiptHash, phase: "restoring", sha256: checkpoint.sha256});
+    }
+    return held.fetch(url, init);
+  }}, true, true);
+  assert.equal(probes, 5);
 });

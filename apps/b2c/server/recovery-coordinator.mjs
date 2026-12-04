@@ -105,11 +105,11 @@ export async function handleRecoveryRequest(storage, env, request) {
       if (!operator || lock.phase !== body.phase || lock.generation !== generation ||
           body.generation !== generation || head?.receiptHash !== body.receiptHash ||
           head?.sha256 !== body.sha256) return [409, {error: "restore_checkpoint_changed"}];
-      return [200, {generation, phase: lock.phase}];
+      return [200, {generation, phase: lock.phase, ...(lock.phase === "restoring" ? {checkpoint: head} : {})}];
     }
     if (action === "/transition") {
       if (!operator || body.generation !== generation || lock.generation !== generation ||
-          !head || body.sha256 !== head.sha256) {
+          !head || body.sha256 !== head.sha256 || body.receiptHash !== head.receiptHash) {
         return [409, {error: "restore_checkpoint_changed"}];
       }
       if (typeof body.phase !== "string") return [400, {error: "invalid_restore_phase"}];

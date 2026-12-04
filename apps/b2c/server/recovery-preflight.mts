@@ -16,6 +16,7 @@ export type RecoveryPreflight = {
 
 export async function prepareRecovery(input: RecoveryPreflight, dependencies = {fetch, inspectRecoveryTarget},
   requireBranchExpiry = false,
+  existingRestore = false,
 ) {
   const authority = new URL(input.authority);
   if (authority.protocol !== "https:" || authority.href !== authority.origin + "/" ||
@@ -26,17 +27,18 @@ export async function prepareRecovery(input: RecoveryPreflight, dependencies = {
   }
   matchRecoveryUrl(input.connectionString, input.target);
   await attestNeonRecoveryTarget(input.target, input.neonApiKey, dependencies.fetch, requireBranchExpiry);
-  const response = await dependencies.fetch(new URL("/acquire", authority), {
+  const response = await dependencies.fetch(new URL(existingRestore ? "/check" : "/acquire", authority), {
     method: "POST",
     redirect: "error",
     signal: AbortSignal.timeout(10_000),
     headers: {authorization: "Bearer " + input.operatorToken, "content-type": "application/json"},
     body: JSON.stringify({operationId: input.operationId, lineage: input.checkpoint.lineage,
-      generation: input.checkpoint.generation, receiptHash: input.checkpoint.receiptHash}),
+      generation: input.checkpoint.generation, receiptHash: input.checkpoint.receiptHash,
+      ...(existingRestore ? {phase: "restoring", sha256: input.checkpoint.sha256} : {})}),
   });
-  if (response.status !== 200) throw new Error("recovery_operation_not_acquired");
+  if (response.status !== 200) throw new Error(existingRestore ? "recovery_restore_not_held" : "recovery_operation_not_acquired");
   const grant = await response.json();
-  if (grant?.generation !== input.checkpoint.generation || !grant.checkpoint) {
+  if (grant?.generation !== input.checkpoint.generation || !grant.checkpoint || (existingRestore && grant.phase !== "restoring")) {
     throw new Error("recovery_authority_checkpoint_mismatch");
   }
   // A failure after acquisition intentionally leaves the operation held. Only
