@@ -22,3 +22,7 @@
 - `npm run check` 및 `npm --prefix apps/b2c run check`
 - 격리 PG17에서 `npm run db:migrate` 및 `npm run test:db`를 실행한다. `B2C_DB_FIXTURES=disposable-loopback` 및 테스트용 브라우저와 pg_dump/pg_restore가 필요하다.
 - `recovery-target.integration.mts`는 유효한 앱 역할, 잔존 세션, 재접속 거부, 오래된 fencing token, 동시 재생, 커밋 직전 원격 승인 상실 후 롤백, 정상 재생, 반복 0건, 대조군 및 정산 보존을 확인한다.
+
+### 12월 4일 합성 리허설 승인 필드
+
+`target.rehearsal`에 원천에서 기록한 `restorePointUtc`, `firstDeletionUtc`, 유효한 합성 주문의 `activeOrderId`, 재삭제 대상에 속한 합성 결제 주문의 `settlementOrderId`를 넣은 다음 승인 해시를 계산한다. UTC 시각은 초 이하 최대 9자리까지 보존한다. Neon의 `branch.parent_timestamp`가 승인 복원점과 같고 그 시각이 첫 삭제보다 빨라야 한다. 리허설 로그인에는 대상 합성 DB의 주문 및 결제 이벤트 SELECT가 필요하다. 각 재생 트랜잭션에서 쓰기 전과 커밋 직전, 활성 방·결제 주문·결제 이벤트를 같은 세션으로 읽고 최초 상태와 비교한다. 원격 성공 출력의 `restorePointUtc`는 DB 복원점이며 독립 원장의 삭제 보장 시각과 서비스 재개 시각은 별도로 수집한다.

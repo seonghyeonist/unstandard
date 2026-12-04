@@ -10,13 +10,15 @@ import {hasSandboxAccess, sandboxAuthChallenge} from "../server/sandbox-access.m
 
 const database = databaseTarget();
 const revision = process.env.GITHUB_SHA ?? "";
+const pinggyHosts = process.env.B2C_PINGGY_KNOWN_HOSTS;
 const clientPath = process.env.B2C_CLOUDFLARED;
 if (!database.local || process.env.B2C_DB_FIXTURES !== "disposable-loopback" ||
-    !clientPath || !/^[0-9a-f]{40}$/.test(revision)) {
+    (!clientPath && !pinggyHosts) || !/^[0-9a-f]{40}$/.test(revision)) {
   throw new Error("Protected HTTPS verification requires an isolated PostgreSQL fixture and a pinned revision");
 }
 
 const secret = randomBytes(32).toString("hex");
+const fixtureId = randomBytes(16).toString("hex");
 const auth = "Basic " + Buffer.from("b2c:" + secret).toString("base64");
 const pages = ["/", "/?sample=1&lang=ko", "/card", "/invite", "/pair"];
 const {pool, handler} = createRuntime({
@@ -25,7 +27,7 @@ const {pool, handler} = createRuntime({
 });
 const server = createServer((req, res) => {
   if (!hasSandboxAccess(secret, req.headers.authorization)) {
-    res.writeHead(401, {"WWW-Authenticate": sandboxAuthChallenge, "Cache-Control": "no-store"}).end();
+    res.writeHead(401, {"WWW-Authenticate": sandboxAuthChallenge, "X-B2C-Fixture": fixtureId, "Cache-Control": "no-store"}).end();
     return;
   }
   if (req.method !== "GET") {
@@ -52,7 +54,7 @@ function tunnelOrigin(child: ChildProcess) {
     const timer = setTimeout(() => reject(new Error("protected_https_url_unavailable")), 30_000);
     function parse(chunk: Buffer) {
       recent = (recent + chunk.toString("utf8")).slice(-8192);
-      const url = recent.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com\b/i)?.[0];
+      const url = pinggyHosts ? recent.match(/https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)*\.pinggy-free\.link\b/i)?.[0] : recent.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com\b/i)?.[0];
       if (url) {
         clearTimeout(timer);
         resolve(new URL(url).origin);
@@ -102,6 +104,8 @@ async function verifyIngress(origin: string) {
 }
 
 let tunnel: ChildProcess | undefined;
+let externalOrigin: string | undefined;
+let passed = false;
 try {
   await pool.query("select 1 from b2c.funnel_events limit 0");
   server.listen(0, "127.0.0.1");
@@ -111,36 +115,56 @@ try {
   const localOrigin = "http://127.0.0.1:" + address.port;
   await verifyIngress(localOrigin);
   console.info(JSON.stringify({revision, ingress: "loopback", protectedPages: pages.length, writesBlocked: true}));
-  tunnel = spawn(clientPath, ["tunnel", "--no-autoupdate", "--protocol", "http2",
+  tunnel = pinggyHosts ? spawn("ssh", ["-F", "/dev/null", "-T", "-p", "443", "-o", "BatchMode=yes",
+    "-o", "PreferredAuthentications=none", "-o", "ForwardAgent=no", "-o", "ConnectTimeout=10",
+    "-o", "StrictHostKeyChecking=yes", "-o", "GlobalKnownHostsFile=/dev/null",
+    "-o", "UserKnownHostsFile=" + pinggyHosts, "-o", "ExitOnForwardFailure=yes",
+    "-R", "0:127.0.0.1:" + address.port, "http@free.pinggy.io", "x:https"],
+  {stdio: ["ignore", "pipe", "pipe"]}) : spawn(clientPath!, ["tunnel", "--no-autoupdate", "--protocol", "http2",
     "--url", localOrigin], {stdio: ["ignore", "pipe", "pipe"]});
   const origin = await tunnelOrigin(tunnel);
+  externalOrigin = origin;
+  console.info(JSON.stringify({revision, issuedHost: new URL(origin).hostname}));
   let ready = false;
   let lastStatus: number | undefined;
   for (let n = 0; n < 18 && !ready; n++) {
-    const response = await probe(origin, "/readyz", true).catch(() => null);
+    const response = await probe(origin, "/readyz").catch(() => null);
     lastStatus = response?.status;
-    ready = response?.status === 204 && response.headers.get("x-b2c-revision") === revision;
+    ready = response?.status === 401 && response.headers.get("x-b2c-fixture") === fixtureId;
     await response?.body?.cancel();
     if (!ready) await delay(2000);
   }
   assert.ok(ready, "protected_https_rehearsal_not_ready:" + (lastStatus ?? "network"));
+  const readyResponse = await probe(origin, "/readyz", true);
+  assert.equal(readyResponse.status, 204);
+  assert.equal(readyResponse.headers.get("x-b2c-revision"), revision);
   await verifyIngress(origin);
-  const stopped = once(tunnel, "exit", {signal: AbortSignal.timeout(5000)});
-  tunnel.kill("SIGTERM");
-  await stopped;
-  let closed = false;
-  for (let n = 0; n < 6 && !closed; n++) {
-    const response = await probe(origin, "/readyz", true).catch(() => null);
-    closed = response !== null && [404, 502, 503, 530].includes(response.status);
-    await response?.body?.cancel();
-    if (!closed) await delay(1500);
-  }
-  assert.ok(closed, "protected_https_retirement_not_confirmed");
-  console.info(JSON.stringify({revision, passedAtUtc: new Date().toISOString(), ingress: "cloudflare-quick-tunnel",
-    database: "disposable-runner-pg17", protectedPages: pages.length, writesBlocked: true, tunnelClosed: true}));
+  passed = true;
 } finally {
-  if (tunnel?.exitCode === null && tunnel.signalCode === null) tunnel.kill("SIGKILL");
-  server.closeAllConnections();
-  await new Promise<void>(resolve => server.close(() => resolve()));
-  await pool.end();
+  try {
+    if (tunnel && tunnel.exitCode === null && tunnel.signalCode === null) {
+      const stopped = once(tunnel, "exit", {signal: AbortSignal.timeout(5000)});
+      tunnel.kill("SIGTERM");
+      await stopped;
+    }
+  } finally {
+    if (tunnel?.exitCode === null && tunnel.signalCode === null) tunnel.kill("SIGKILL");
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await pool.end();
+    if (externalOrigin) {
+      let retiredStatus: number | undefined;
+      for (let n = 0; n < 6 && !retiredStatus; n++) {
+        const response = await probe(externalOrigin, "/readyz").catch(() => null);
+        if (response && [404, 410, 502, 503, 530].includes(response.status) &&
+            !response.headers.has("x-b2c-fixture")) retiredStatus = response.status;
+        await response?.body?.cancel();
+        if (!retiredStatus) await delay(1500);
+      }
+      console.info(JSON.stringify({revision, ingress: pinggyHosts ? "pinggy-free" : "cloudflare-quick-tunnel",
+        host: new URL(externalOrigin).hostname, externalChecksPassed: passed, retiredStatus,
+        checkedAtUtc: new Date().toISOString()}));
+      assert.ok(retiredStatus, "protected_https_retirement_not_confirmed");
+    }
+  }
 }

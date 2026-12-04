@@ -148,11 +148,24 @@ test("restore preflight obtains one trusted grant before probing the pinned data
   assert.equal(probes, 2);
   const now = Date.now();
   const created_at = new Date(now - 60_000).toISOString();
-  const api = (provider = metadata) => metadataFetch(() => Response.json({generation: 1, checkpoint: envelope}), provider);
+  const restorePointUtc = "2026-01-01T00:00:00.000001Z";
+  target.rehearsal = {restorePointUtc, firstDeletionUtc: "2026-01-01T00:00:00.000002Z",
+    activeOrderId: randomUUID(), settlementOrderId: orderId};
+  const pinned = {...metadata, branch: {...metadata.branch, parent_timestamp: restorePointUtc}};
+  const api = (provider = pinned as typeof metadata) => metadataFetch(() => Response.json({generation: 1, checkpoint: envelope}), provider);
   await assert.rejects(prepareRecovery(input, {inspectRecoveryTarget, fetch: api()}, true),
     /recovery_neon_branch_expiry_invalid/);
   const expiry = {created_at, expires_at: new Date(now + 60_000).toISOString()};
-  const expires = {...metadata, branch: {...metadata.branch, ...expiry}};
+  const expires = {...pinned, branch: {...pinned.branch, ...expiry}};
+  for (const parent_timestamp of [undefined, "2026-01-01T00:00:00.000009Z"]) {
+    await assert.rejects(prepareRecovery(input, {inspectRecoveryTarget,
+      fetch: api({...expires, branch: {...expires.branch, parent_timestamp}} as typeof metadata)}, true),
+    /recovery_neon_restore_point_mismatch/);
+  }
+  await assert.rejects(prepareRecovery({...input, target: {...target, rehearsal: {...target.rehearsal,
+    firstDeletionUtc: restorePointUtc}}}, {inspectRecoveryTarget, fetch: api(expires)}, true),
+  /recovery_neon_restore_point_mismatch/);
+  assert.equal(probes, 2);
   await prepareRecovery(input, {inspectRecoveryTarget, fetch: api(expires)}, true);
   const extended = {...expires, branch: {...expires.branch, expires_at: new Date(now + 86_400_000).toISOString()}};
   await assert.rejects(prepareRecovery(input, {inspectRecoveryTarget,

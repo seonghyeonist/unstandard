@@ -22,6 +22,8 @@ export function recoveryApprovalHash(input: ReplayApproval) {
     target.role, target.lineage, target.targetId, checkpoint.generation, checkpoint.sha256,
     checkpoint.receiptHash, checkpoint.records, input.operationId, input.fencingToken,
     input.revision, input.migration,
+    ...(target.rehearsal ? [target.rehearsal.restorePointUtc, target.rehearsal.firstDeletionUtc,
+      target.rehearsal.activeOrderId, target.rehearsal.settlementOrderId] : []),
   ])).digest("hex");
 }
 
@@ -109,13 +111,35 @@ export async function rehearseOnRecoverySession(
 ) {
   const restoredRooms = approval.checkpoint.records;
   if (!restoredRooms) throw new Error("recovery_rehearsal_fixture_mismatch");
-  const replay = await replayOnRecoverySession(client, approval, orderIds, checkAuthority, restoredRooms);
+  const controls = approval.target.rehearsal;
+  if (!controls || orderIds.includes(controls.activeOrderId) || !orderIds.includes(controls.settlementOrderId)) {
+    throw new Error("recovery_rehearsal_controls_invalid");
+  }
+  let baseline: string | undefined;
+  const checkControlsAndAuthority = async () => {
+    await checkAuthority();
+    const {rows} = await client.query<{snapshot: string}>(`
+      select jsonb_build_array(to_jsonb(r), to_jsonb(a), to_jsonb(s),
+        (select jsonb_agg(to_jsonb(e) order by e.event_id) from b2c.payment_events e where e.order_id = s.id)
+      )::text as snapshot
+      from b2c.rooms r join b2c.orders a on a.id = r.order_id cross join b2c.orders s
+      where a.id = $1 and r.revoked_at is null and r.expires_at > clock_timestamp()
+        and a.state = 'paid' and a.payment_mode = 'synthetic'
+        and s.id = $2 and s.state = 'paid' and s.payment_mode = 'synthetic'
+        and exists (select 1 from b2c.payment_events e where e.order_id = s.id and e.provider_tx = s.provider_tx)
+    `, [controls.activeOrderId, controls.settlementOrderId]);
+    if (rows.length !== 1 || (baseline !== undefined && rows[0].snapshot !== baseline)) {
+      throw new Error("recovery_rehearsal_controls_mismatch");
+    }
+    baseline = rows[0].snapshot;
+  };
+  const replay = await replayOnRecoverySession(client, approval, orderIds, checkControlsAndAuthority, restoredRooms);
   const firstCommittedAtUtc = new Date().toISOString();
-  const repeated = await replayOnRecoverySession(client, approval, orderIds, checkAuthority, 0);
+  const repeated = await replayOnRecoverySession(client, approval, orderIds, checkControlsAndAuthority, 0);
   if (replay.purgedRooms !== restoredRooms || repeated.purgedRooms !== 0) {
     throw new Error("recovery_rehearsal_replay_mismatch");
   }
-  return {...replay, restoredRooms, firstCommittedAtUtc, repeatedPurgedRooms: repeated.purgedRooms,
+  return {...replay, restoredRooms, controlsPreserved: true, firstCommittedAtUtc, repeatedPurgedRooms: repeated.purgedRooms,
     repeatCommittedAtUtc: new Date().toISOString()};
 }
 
@@ -155,7 +179,7 @@ export async function replayNeonRecovery(
     // success and failure. Independent verification decides when to reopen access.
     if (!rehearsal) return await replayOnRecoverySession(client, approved, replay.orderIds, checkAuthority);
     const result = await rehearseOnRecoverySession(client, approved, replay.orderIds, checkAuthority);
-    return {...result, replayStartedAtUtc, preflightCompletedAtUtc};
+    return {...result, restorePointUtc: approved.target.rehearsal!.restorePointUtc, replayStartedAtUtc, preflightCompletedAtUtc};
   } finally {
     await client.end();
   }

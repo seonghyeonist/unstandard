@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   fixture:
-    if: github.repository == 'seonghyeonist/unstandard' && !github.event.deleted && contains(github.event.head_commit.message, '[b2c-https-fixture]')
+    if: github.repository == 'seonghyeonist/unstandard' && github.event.repository.private == false && !github.event.deleted && contains(github.event.head_commit.message, '[b2c-https-fixture]')
     runs-on: ubuntu-24.04
     timeout-minutes: 6
     defaults:
@@ -47,10 +47,8 @@ jobs:
           npm ci --no-audit --no-fund
           npm run build
           npm run db:migrate
-          binary="$RUNNER_TEMP/cloudflared"
-          curl --fail --silent --show-error --location --proto '=https' --max-time 60 \
-            https://github.com/cloudflare/cloudflared/releases/download/2026.11.0/cloudflared-linux-amd64 \
-            --output "$binary"
-          printf '%s  %s\n' 51f7c68b57ed7269164075d7e789efce5b59355982f06392deeb037d982a51fd "$binary" | sha256sum --check --status
-          chmod 0700 "$binary"
-          B2C_CLOUDFLARED="$binary" timeout --kill-after=8s 150s node scripts/verify-protected-https.mts
+          known_hosts="$RUNNER_TEMP/b2c-pinggy-host"
+          ssh-keyscan -T 8 -t rsa -p 443 free.pinggy.io 2>/dev/null | sort -u > "$known_hosts"
+          test "$(wc -l < "$known_hosts")" -eq 1
+          test "$(ssh-keygen -lf "$known_hosts" -E sha256 | awk '{print $2}')" = 'SHA256:nFd5rfJMGuZXvfeRzJ/BtT3TfksAxTWMajcrHRcI7AM'
+          B2C_PINGGY_KNOWN_HOSTS="$known_hosts" timeout --kill-after=8s 150s node scripts/verify-protected-https.mts

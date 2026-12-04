@@ -6,7 +6,22 @@ export type NeonRecoveryTarget = RecoveryTarget & {
   branchId: string;
   parentBranchId: string;
   endpointId: string;
+  rehearsal?: {
+    restorePointUtc: string;
+    firstDeletionUtc: string;
+    activeOrderId: string;
+    settlementOrderId: string;
+  };
 };
+
+// Normalize UTC fractions without dropping PostgreSQL microseconds.
+function utcInstant(value: unknown) {
+  const match = typeof value === "string" && /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(?:Z|\+00:00)$/.exec(value);
+  if (!match) return null;
+  const seconds = new Date(match[1] + "Z");
+  if (!Number.isFinite(+seconds) || seconds.toISOString().slice(0, 19) !== match[1]) return null;
+  return match[1] + "." + (match[2] ?? "").padEnd(9, "0") + "Z";
+}
 
 export async function attestNeonRecoveryTarget(target: NeonRecoveryTarget, apiKey: string, request: typeof fetch,
   requireBranchExpiry = false,
@@ -49,6 +64,12 @@ export async function attestNeonRecoveryTarget(target: NeonRecoveryTarget, apiKe
     throw new Error("neon_recovery_metadata_mismatch");
   }
   if (requireBranchExpiry) {
+    const point = utcInstant(target.rehearsal?.restorePointUtc);
+    const deletion = utcInstant(target.rehearsal?.firstDeletionUtc);
+    if (!point || !deletion || point >= deletion || point !== utcInstant(branch.parent_timestamp) ||
+        deletion > utcInstant(new Date().toISOString())!) {
+      throw new Error("recovery_neon_restore_point_mismatch");
+    }
     const created = typeof branch.created_at === "string" ? Date.parse(branch.created_at) : NaN;
     const expires = typeof branch.expires_at === "string" ? Date.parse(branch.expires_at) : NaN;
     if (!(created <= Date.now() && expires > Date.now() && expires - created <= 86_400_000)) {

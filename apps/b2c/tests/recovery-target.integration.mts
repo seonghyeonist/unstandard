@@ -55,7 +55,9 @@ test("PG17 fences a real replay transaction and rolls back if the external grant
   const fixtureIds = [...deletedIds, control];
   const target = {host: "attested.example.com", port: 5432, database: "unstandard_b2c" as const,
     role, lineage: randomUUID(), targetId: randomUUID(), organizationId: "org-fixture",
-    projectId: "fixture", branchId: "br-fixture", parentBranchId: "br-parent", endpointId: "ep-fixture"};
+    projectId: "fixture", branchId: "br-fixture", parentBranchId: "br-parent", endpointId: "ep-fixture",
+    rehearsal: {restorePointUtc: "2026-01-01T00:00:00Z", firstDeletionUtc: "2026-01-01T00:01:00Z",
+      activeOrderId: control, settlementOrderId: deleted}};
   const url = new URL(fixture.value);
   url.username = role;
   url.password = secret;
@@ -88,7 +90,12 @@ test("PG17 fences a real replay transaction and rolls back if the external grant
     await admin.query(`insert into b2c.orders (id, request_key, sku, usd_cents, price_id)
       select id, id, 'fixture', 899, 'fixture' from unnest($1::uuid[]) ids(id)`, [fixtureIds]);
     await admin.query(`insert into b2c.rooms (order_id, expires_at)
-      select id, now() from unnest($1::uuid[]) ids(id)`, [fixtureIds]);
+      select id, case when id = $2 then now() + interval '1 day' else now() end
+      from unnest($1::uuid[]) ids(id)`, [fixtureIds, control]);
+    await admin.query(`update b2c.orders set state = 'paid', paid_at = now(), provider_tx = id::text,
+      payment_mode = 'synthetic' where id = any($1::uuid[])`, [[control, deleted]]);
+    await admin.query(`insert into b2c.payment_events (event_id, event_type, provider_tx, order_id, occurred_at)
+      values ($1, 'fixture.settled', $1, $2, now())`, [deleted, deleted]);
     await client.connect();
     await oldWriter.connect();
     const allow = async () => {};
@@ -120,9 +127,11 @@ test("PG17 fences a real replay transaction and rolls back if the external grant
     assert.equal((await client.query("select 1 from b2c.rooms where order_id = any($1::uuid[])", [deletedIds])).rowCount, 104);
     await assert.rejects(replayOnRecoverySession(client, approval, deletedIds, allow, 0),
       /recovery_rehearsal_fixture_mismatch/);
+    await assert.rejects(rehearseOnRecoverySession(client, approval, [...deletedIds.slice(1), control], allow),
+      /recovery_rehearsal_controls_invalid/);
     const {firstCommittedAtUtc, repeatCommittedAtUtc, ...counts} =
       await rehearseOnRecoverySession(client, approval, deletedIds, race);
-    assert.deepEqual(counts, {records: 104, remaining: 0, purgedRooms: 104, restoredRooms: 104, repeatedPurgedRooms: 0});
+    assert.deepEqual(counts, {records: 104, remaining: 0, purgedRooms: 104, restoredRooms: 104, repeatedPurgedRooms: 0, controlsPreserved: true});
     assert.ok(Date.parse(firstCommittedAtUtc) <= Date.parse(repeatCommittedAtUtc));
     await assert.rejects(rehearseOnRecoverySession(client, approval, deletedIds, allow),
       /recovery_rehearsal_fixture_mismatch/);
@@ -135,6 +144,7 @@ test("PG17 fences a real replay transaction and rolls back if the external grant
     try {
       await cleanup.query("grant connect on database unstandard_b2c to public");
       await cleanup.query("delete from b2c.rooms where order_id = any($1::uuid[])", [fixtureIds]);
+      await cleanup.query("delete from b2c.payment_events where order_id = $1", [deleted]);
       await cleanup.query("delete from b2c.orders where id = any($1::uuid[])", [fixtureIds]);
       await cleanup.query("drop schema if exists b2c_recovery cascade");
       await cleanup.query(`drop owned by ${role}`);
