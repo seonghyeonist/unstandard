@@ -27,6 +27,9 @@ test("external authority serializes operations, retains crashed holders, and rej
     return {status: reply.status, body: await reply.json()};
   };
   const write = randomUUID();
+  assert.equal((await request("acquire", maintainer, write, {operationId: null, generation: 0})).status, 400);
+  assert.equal((await request("acquire", maintainer, write, {operationId: [write], generation: 0})).status, 400);
+  assert.equal(contents.has("active"), false);
   const restore = randomUUID();
   const other = randomUUID();
   const payload = {recordTags: ["b".repeat(43)], sha256: "d".repeat(64), records: 1, encryptedLedger: "b".repeat(64)};
@@ -35,6 +38,8 @@ test("external authority serializes operations, retains crashed holders, and rej
   assert.equal((await request("acquire", maintainer, write, {generation: 0})).status, 200);
   assert.equal((await request("release", maintainer, write)).status, 409);
   assert.equal((await request("publish", operator, write, {...payload, generation: 0})).status, 400);
+  assert.equal((await request("publish", maintainer, write, {...payload, sha256: [payload.sha256], generation: 0})).status, 400);
+  assert.equal(contents.has("head"), false);
   const initial = await request("publish", maintainer, write, {...payload, generation: 0});
   assert.equal(initial.status, 200);
   assert.equal(initial.body.generation, 1);

@@ -64,12 +64,12 @@ export async function handleRecoveryRequest(storage, env, request) {
     return response(404, {error: "unknown_operation"});
   }
   const body = await parseBody(request);
-  if (!body || !uuid.test(body.operationId ?? "") || body.lineage !== env.RECOVERY_LINEAGE) {
+  if (!body || typeof body.operationId !== "string" || !uuid.test(body.operationId) || body.lineage !== env.RECOVERY_LINEAGE) {
     return response(400, {error: "invalid_operation"});
   }
   const {operationId} = body;
   const purpose = operator ? "restore" : "maintenance";
-  if (action === "/publish" && (operator || !hash.test(body.sha256 ?? "") ||
+  if (action === "/publish" && (operator || typeof body.sha256 !== "string" || !hash.test(body.sha256) ||
       !Number.isSafeInteger(body.records) || body.records < 0 || body.records > maxRecords ||
       !Array.isArray(body.recordTags) || body.recordTags.length !== body.records ||
       body.recordTags.some((tag, index) => typeof tag !== "string" || !recordTag.test(tag) ||
@@ -88,7 +88,8 @@ export async function handleRecoveryRequest(storage, env, request) {
     const lock = await tx.get("active");
     const ownsLock = lock?.operationId === operationId && lock.purpose === purpose;
     if (head && head.lineage !== env.RECOVERY_LINEAGE) return [409, {error: "authority_lineage_mismatch"}];
-    if (head && (!hash.test(head.receiptHash ?? "") || !Array.isArray(head.recordTags))) {
+    if (head && (typeof head.receiptHash !== "string" || !hash.test(head.receiptHash) ||
+      typeof head.sha256 !== "string" || !hash.test(head.sha256) || !Array.isArray(head.recordTags))) {
       return [409, {error: "authority_legacy_checkpoint"}];
     }
     if (action === "/acquire") {
