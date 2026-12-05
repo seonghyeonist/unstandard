@@ -96,6 +96,9 @@ export async function replayOnRecoverySession(
     for (; offset < ids.length; offset += 100) {
       purgedRooms += await eraseRelationships(tx, ids.slice(offset, offset + 100), now);
     }
+    if (expectedRooms !== undefined && purgedRooms !== expectedRooms) {
+      throw new Error("recovery_rehearsal_replay_mismatch");
+    }
     const verified = await scan();
     if (verified.remaining || verified.records !== ids.length) throw new Error("recovery_replay_verification_failed");
     await checkAuthority();
@@ -104,10 +107,25 @@ export async function replayOnRecoverySession(
   });
 }
 
+type CommitEvidence = {
+  stage: "first_replay" | "repeat_replay";
+  committedAtUtc: string;
+  records: number;
+  remaining: number;
+  purgedRooms: number;
+};
+
+function commitEvidence(stage: CommitEvidence["stage"],
+  {records, remaining, purgedRooms}: Pick<CommitEvidence, "records" | "remaining" | "purgedRooms">,
+): CommitEvidence {
+  return {stage, committedAtUtc: new Date().toISOString(), records, remaining, purgedRooms};
+}
+
 // Acquire the authority only once. The repeat proof gets a fresh transaction
 // and rechecks the same durable grant through the same pinned client.
 export async function rehearseOnRecoverySession(
   client: pg.Client, approval: ReplayApproval, orderIds: string[], checkAuthority: () => Promise<void>,
+  onCommit?: (evidence: CommitEvidence) => void,
 ) {
   const restoredRooms = approval.checkpoint.records;
   if (!restoredRooms) throw new Error("recovery_rehearsal_fixture_mismatch");
@@ -134,19 +152,20 @@ export async function rehearseOnRecoverySession(
     baseline = rows[0].snapshot;
   };
   const replay = await replayOnRecoverySession(client, approval, orderIds, checkControlsAndAuthority, restoredRooms);
-  const firstCommittedAtUtc = new Date().toISOString();
+  const first = commitEvidence("first_replay", replay);
+  onCommit?.(first);
   const repeated = await replayOnRecoverySession(client, approval, orderIds, checkControlsAndAuthority, 0);
-  if (replay.purgedRooms !== restoredRooms || repeated.purgedRooms !== 0) {
-    throw new Error("recovery_rehearsal_replay_mismatch");
-  }
-  return {...replay, restoredRooms, controlsPreserved: true, firstCommittedAtUtc, repeatedPurgedRooms: repeated.purgedRooms,
-    repeatCommittedAtUtc: new Date().toISOString()};
+  const repeat = commitEvidence("repeat_replay", repeated);
+  onCommit?.(repeat);
+  return {...replay, restoredRooms, controlsPreserved: true, firstCommittedAtUtc: first.committedAtUtc,
+    repeatedPurgedRooms: repeated.purgedRooms, repeatCommittedAtUtc: repeat.committedAtUtc};
 }
 
 export async function replayNeonRecovery(
   input: RecoveryPreflight & Pick<ReplayApproval, "revision" | "migration" | "fencingToken">,
   executingRevision: string,
   rehearsal = false,
+  onCommit?: (evidence: CommitEvidence) => void,
 ) {
   if (!/^[0-9a-f]{40}$/.test(executingRevision) || input.revision !== executingRevision ||
       !/^[0-9a-f]{64}$/.test(input.migration) || !/^[0-9a-f]{64}$/.test(input.fencingToken)) {
@@ -187,8 +206,9 @@ export async function replayNeonRecovery(
       await attestNeonRecoveryTarget(approved.target, approved.neonApiKey, fetch, rehearsal);
       await authority("/check", {phase: "replaying"});
     };
-    const result = rehearsal ? await rehearseOnRecoverySession(client, approved, replay.orderIds, checkAuthority)
+    const result = rehearsal ? await rehearseOnRecoverySession(client, approved, replay.orderIds, checkAuthority, onCommit)
       : await replayOnRecoverySession(client, approved, replay.orderIds, checkAuthority);
+    if (!rehearsal) onCommit?.(commitEvidence("first_replay", result));
     // A failed or ambiguous transition leaves quarantine and ownership to the operator.
     await authority("/transition", {expectedPhase: "replaying", phase: "verifying"});
     return rehearsal ? {...result, restorePointUtc: approved.target.rehearsal!.restorePointUtc,

@@ -120,17 +120,27 @@ test("PG17 fences a real replay transaction and rolls back if the external grant
         await contender.end();
       }
     };
+    const commits: unknown[] = [];
     let checks = 0;
-    await assert.rejects(replayOnRecoverySession(client, approval, deletedIds, async () => {
+    await assert.rejects(rehearseOnRecoverySession(client, approval, deletedIds, async () => {
       if (++checks === 2) throw new Error("fixture authority lost before commit");
-    }), /fixture authority lost before commit/);
+    }, result => commits.push(result)), /fixture authority lost before commit/);
+    assert.equal(commits.length, 0);
     assert.equal((await client.query("select 1 from b2c.rooms where order_id = any($1::uuid[])", [deletedIds])).rowCount, 104);
     await assert.rejects(replayOnRecoverySession(client, approval, deletedIds, allow, 0),
       /recovery_rehearsal_fixture_mismatch/);
     await assert.rejects(rehearseOnRecoverySession(client, approval, [...deletedIds.slice(1), control], allow),
       /recovery_rehearsal_controls_invalid/);
+    checks = 0;
     const {firstCommittedAtUtc, repeatCommittedAtUtc, ...counts} =
-      await rehearseOnRecoverySession(client, approval, deletedIds, race);
+      await rehearseOnRecoverySession(client, approval, deletedIds, async () => {
+        if (++checks === 3) assert.equal(commits.length, 1, "first commit evidence must precede the repeat check");
+        await race();
+      }, result => commits.push(result));
+    assert.deepEqual(commits, [
+      {stage: "first_replay", committedAtUtc: firstCommittedAtUtc, records: 104, remaining: 0, purgedRooms: 104},
+      {stage: "repeat_replay", committedAtUtc: repeatCommittedAtUtc, records: 104, remaining: 0, purgedRooms: 0},
+    ]);
     assert.deepEqual(counts, {records: 104, remaining: 0, purgedRooms: 104, restoredRooms: 104, repeatedPurgedRooms: 0, controlsPreserved: true});
     assert.ok(Date.parse(firstCommittedAtUtc) <= Date.parse(repeatCommittedAtUtc));
     await assert.rejects(rehearseOnRecoverySession(client, approval, deletedIds, allow),

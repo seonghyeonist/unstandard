@@ -28,3 +28,5 @@
 `target.rehearsal`에 원천에서 기록한 `restorePointUtc`, `firstDeletionUtc`, 유효한 합성 주문의 `activeOrderId`, 재삭제 대상에 속한 합성 결제 주문의 `settlementOrderId`를 넣은 다음 승인 해시를 계산한다. UTC 시각은 초 이하 최대 9자리까지 보존한다. Neon의 `branch.parent_timestamp`가 승인 복원점과 같고 그 시각이 첫 삭제보다 빨라야 한다. 리허설 로그인에는 대상 합성 DB의 주문 및 결제 이벤트 SELECT가 필요하다. 각 재생 트랜잭션에서 쓰기 전과 커밋 직전, 활성 방·결제 주문·결제 이벤트를 같은 세션으로 읽고 최초 상태와 비교한다. 원격 성공 출력의 `restorePointUtc`는 DB 복원점이며 독립 원장의 삭제 보장 시각과 서비스 재개 시각은 별도로 수집한다.
 
 PITR 전에 외부 원장 `/acquire`로 작업을 확보하고 영수증을 포함한 `/transition`으로 `locked → restoring`을 기록한다. PITR 후 위 CLI는 같은 작업에 대해 `restoring → replaying` 전이를 원자적으로 획득한 뒤 쓰기를 시작하고, 모든 재생 트랜잭션이 성공한 뒤 `verifying`으로 넘긴다. 성공이나 오류에서 자동 해제하지 않는다. 원장과 러너가 같은 프로토콜을 사용해야 하므로 분리된 합성 원장에서 먼저 검증한다.
+
+재생 CLI는 PostgreSQL이 커밋 성공을 응답한 직후 `recovery_replay_committed` 이벤트를 stderr에 기록한다. 이벤트는 SHA, 단계, UTC 시각과 합계만 담는다. 이후 반복 재생이나 원장 전이가 실패해도 앞선 커밋 이벤트는 대조에 사용할 수 있다. 프로세스 또는 연결이 끊겨 이벤트가 없다면 DB 결과는 미확정으로 유지한다. 최종 성공 JSON은 원장이 `verifying` 전이를 확인한 뒤 stdout에 기록하며, 앱 재개는 독립 검증 이후에만 수행한다.

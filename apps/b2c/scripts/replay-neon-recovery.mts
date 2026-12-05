@@ -28,7 +28,9 @@ try {
     neonApiKey: required("B2C_RECOVERY_NEON_API_KEY"),
     operatorToken: required("B2C_RECOVERY_OPERATOR_TOKEN"),
     ledgerKey: Buffer.from(keyHex, "hex"),
-  }, revision, rehearsal);
+  }, revision, rehearsal, evidence => {
+    console.error(JSON.stringify({event: "recovery_replay_committed", revision, ...evidence}));
+  });
   console.info(JSON.stringify(result));
 } catch (error) {
   const code = error instanceof Error && /^recovery_[a-z_]+$/.test(error.message)
