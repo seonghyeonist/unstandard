@@ -54,10 +54,14 @@ export async function verifyRecoveryConnection(client: pg.Client, approvedTarget
   verifyRecoveryTargetIdentity(rows, approvedTarget);
 }
 
-export async function inspectRecoveryTarget(connectionString: string, approvedTarget: RecoveryTarget) {
+export function recoveryClient(connectionString: string, approvedTarget: RecoveryTarget) {
   const url = matchRecoveryUrl(connectionString, approvedTarget);
-  const client = new pg.Client({connectionString: url.href, ssl: {rejectUnauthorized: true},
+  return new pg.Client({connectionString: url.href, ssl: {rejectUnauthorized: true},
     connectionTimeoutMillis: 5_000, statement_timeout: 5_000, options: "-c search_path=pg_catalog"});
+}
+
+export async function inspectRecoveryTarget(connectionString: string, approvedTarget: RecoveryTarget) {
+  const client = recoveryClient(connectionString, approvedTarget);
   try {
     await client.connect();
     await verifyRecoveryConnection(client, approvedTarget);

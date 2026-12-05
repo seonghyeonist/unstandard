@@ -1,0 +1,38 @@
+services:
+  - type: web
+    name: unstandard-b2c-recovery-preview
+    runtime: docker
+    repo: https://github.com/seonghyeonist/unstandard
+    branch: pivot/p7-p9-recovery
+    plan: free
+    region: ohio
+    autoDeployTrigger: "off"
+    dockerContext: apps/b2c
+    dockerfilePath: apps/b2c/Dockerfile
+    healthCheckPath: /healthz
+    envVars:
+      - key: B2C_ORIGIN
+        sync: false
+      - key: B2C_AI_ENABLED
+        value: "false"
+      - key: B2C_IDLE_CARD_SWEEP_MINUTES
+        value: "30"
+      - key: B2C_PAYMENT_MODE
+        value: sandbox
+      - key: B2C_SANDBOX_ACCESS_KEY
+        sync: false
+      - key: B2C_PAYMENT_TOKEN_KEY
+        sync: false
+      # Set only an isolated rehearsal database and Sandbox credentials.
+      - key: B2C_DATABASE_URL
+        sync: false
+      - key: B2C_EXPECT_DB_HOST
+        sync: false
+      - key: B2C_POLAR_ACCESS_TOKEN
+        sync: false
+      - key: B2C_POLAR_PRODUCT_ID
+        sync: false
+      - key: B2C_POLAR_ORGANIZATION_ID
+        sync: false
+      - key: B2C_POLAR_WEBHOOK_SECRET
+        sync: false

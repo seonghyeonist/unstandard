@@ -2,13 +2,13 @@ name: B2C product CI
 
 on:
   push:
-    branches: [pivot/b2c-v4-product-acceleration]
+    branches: [pivot/b2c-v4-product-acceleration, pivot/p7-p9-recovery]
 
 permissions:
   contents: read
 
 concurrency:
-  group: b2c-product-ci
+  group: b2c-product-ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
