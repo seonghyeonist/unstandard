@@ -20,13 +20,21 @@ test("external authority serializes operations, retains crashed holders, and rej
   const lineage = randomUUID();
   const operator = "a".repeat(64);
   const maintainer = "b".repeat(64);
-  const env = {RECOVERY_LINEAGE: lineage, RECOVERY_OPERATOR_TOKEN: operator, RECOVERY_MAINTENANCE_TOKEN: maintainer};
-  const request = async (action, token, operationId, body) => {
-    const reply = await handleRecoveryRequest(storage, env, new Request("https://coordinator.example/" + action,
+  const verifier = "c".repeat(64);
+  const env = {RECOVERY_LINEAGE: lineage, RECOVERY_OPERATOR_TOKEN: operator,
+    RECOVERY_MAINTENANCE_TOKEN: maintainer, RECOVERY_VERIFIER_TOKEN: verifier};
+  const request = async (action, token, operationId, body, credentials = env) => {
+    const reply = await handleRecoveryRequest(storage, credentials, new Request("https://coordinator.example/" + action,
       {method: "POST", headers: {authorization: "Bearer " + token}, body: JSON.stringify({lineage, operationId, ...body})}));
     return {status: reply.status, body: await reply.json()};
   };
   const write = randomUUID();
+  for (const value of [undefined, operator, maintainer]) {
+    assert.equal((await request("acquire", maintainer, write, {generation: 0},
+      {...env, RECOVERY_VERIFIER_TOKEN: value})).status, 503);
+  }
+  assert.equal((await request("acquire", verifier, write, {generation: 0})).status, 403);
+  assert.equal((await request("publish", verifier, write, {generation: 0})).status, 403);
   assert.equal((await request("acquire", maintainer, write, {operationId: null, generation: 0})).status, 400);
   assert.equal((await request("acquire", maintainer, write, {operationId: [write], generation: 0})).status, 400);
   assert.equal(contents.has("active"), false);
@@ -67,7 +75,7 @@ test("external authority serializes operations, retains crashed holders, and rej
   const transition = (id, expectedPhase, phase, generation = 1, sha256 = payload.sha256) =>
     request("transition", operator, id, {generation, sha256, receiptHash, expectedPhase, phase});
   assert.equal((await request("release", operator, holder, {disposition: "verified"})).status, 409);
-  assert.equal((await transition(holder, "locked", "verified")).status, 409);
+  assert.equal((await transition(holder, "locked", "verified")).status, 403);
   assert.equal((await request("transition", operator, holder,
     {...fence, expectedPhase: "locked", phase: "restoring", receiptHash: "f".repeat(64)})).status, 409);
   assert.equal((await transition(holder, "locked", "restoring", 0)).status, 409);
@@ -85,16 +93,30 @@ test("external authority serializes operations, retains crashed holders, and rej
     {generation: 1, phase: "replaying"});
   assert.equal((await request("release", operator, holder, {disposition: "aborted"})).status, 409);
   assert.equal((await transition(holder, "replaying", "verifying")).status, 200);
-  assert.equal((await transition(holder, "verifying", "verified")).status, 200);
-  assert.equal((await request("release", operator, holder, {disposition: "verified"})).status, 200);
+  assert.equal((await transition(holder, "verifying", "verified")).status, 403);
+  assert.equal((await request("release", verifier, holder, {disposition: "verified"})).status, 409);
+  assert.deepEqual((await request("check", verifier, holder, {...fence, phase: "verifying"})).body,
+    {generation: 1, phase: "verifying"});
+  const finish = {...fence, expectedPhase: "verifying", phase: "verified"};
+  assert.equal((await request("transition", verifier, holder, {...finish, receiptHash: "f".repeat(64)})).status, 409);
+  assert.equal((await request("transition", verifier, holder, finish)).status, 200);
+  assert.equal((await request("release", operator, holder, {disposition: "verified"})).status, 409);
+  assert.equal((await request("release", verifier, holder, {disposition: "verified"})).status, 200);
   const interrupted = randomUUID();
   assert.equal((await request("acquire", operator, interrupted, {generation: 1, receiptHash})).status, 200);
+  assert.equal((await request("transition", verifier, interrupted,
+    {...fence, expectedPhase: "locked", phase: "restoring"})).status, 403);
   assert.equal((await transition(interrupted, "locked", "restoring")).status, 200);
   assert.equal((await transition(interrupted, "restoring", "quarantined")).status, 200);
-  assert.equal((await transition(interrupted, "quarantined", "verified")).status, 409);
+  assert.equal((await request("transition", verifier, interrupted,
+    {...finish, expectedPhase: "quarantined"})).status, 409);
   assert.equal((await request("acquire", maintainer, randomUUID(), {generation: 1, receiptHash})).status, 409);
   assert.equal((await request("release", operator, interrupted, {disposition: "verified"})).status, 409);
-  assert.equal((await request("release", operator, interrupted, {disposition: "aborted"})).status, 200);
+  assert.equal((await request("release", operator, interrupted, {disposition: "aborted"})).status, 409);
+  assert.equal((await request("release", verifier, interrupted, {disposition: "aborted"})).status, 200);
+  const unstarted = randomUUID();
+  assert.equal((await request("acquire", operator, unstarted, {generation: 1, receiptHash})).status, 200);
+  assert.equal((await request("release", operator, unstarted, {disposition: "aborted"})).status, 200);
   assert.equal((await request("acquire", operator, holder, {generation: 1, receiptHash})).status, 409);
   const next = randomUUID();
   assert.equal((await request("acquire", maintainer, next, {generation: 1, receiptHash})).status, 200);

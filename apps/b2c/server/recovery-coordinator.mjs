@@ -53,22 +53,27 @@ async function parseBody(request) {
 export async function handleRecoveryRequest(storage, env, request) {
   const action = new URL(request.url).pathname;
   const header = request.headers.get("authorization");
-  if (!hash.test(env.RECOVERY_MAINTENANCE_TOKEN ?? "") || !hash.test(env.RECOVERY_OPERATOR_TOKEN ?? "") ||
-      env.RECOVERY_MAINTENANCE_TOKEN === env.RECOVERY_OPERATOR_TOKEN || !uuid.test(env.RECOVERY_LINEAGE ?? "")) {
+  const credentials = [env.RECOVERY_MAINTENANCE_TOKEN, env.RECOVERY_OPERATOR_TOKEN, env.RECOVERY_VERIFIER_TOKEN];
+  if (credentials.some(token => typeof token !== "string" || !hash.test(token)) ||
+      new Set(credentials).size !== credentials.length || !uuid.test(env.RECOVERY_LINEAGE ?? "")) {
     return response(503, {error: "authority_unconfigured"});
   }
   const operator = matchesToken(header, env.RECOVERY_OPERATOR_TOKEN);
   const maintainer = matchesToken(header, env.RECOVERY_MAINTENANCE_TOKEN);
-  if (!operator && !maintainer) return response(401, {error: "unauthorized"});
+  const verifier = matchesToken(header, env.RECOVERY_VERIFIER_TOKEN);
+  if (!operator && !maintainer && !verifier) return response(401, {error: "unauthorized"});
   if (request.method !== "POST" || !["/acquire", "/publish", "/check", "/transition", "/release"].includes(action)) {
     return response(404, {error: "unknown_operation"});
+  }
+  if (verifier && (action === "/acquire" || action === "/publish")) {
+    return response(403, {error: "verifier_action_forbidden"});
   }
   const body = await parseBody(request);
   if (!body || typeof body.operationId !== "string" || !uuid.test(body.operationId) || body.lineage !== env.RECOVERY_LINEAGE) {
     return response(400, {error: "invalid_operation"});
   }
   const {operationId} = body;
-  const purpose = operator ? "restore" : "maintenance";
+  const purpose = maintainer ? "maintenance" : "restore";
   if (action === "/publish" && (operator || typeof body.sha256 !== "string" || !hash.test(body.sha256) ||
       !Number.isSafeInteger(body.records) || body.records < 0 || body.records > maxRecords ||
       !Array.isArray(body.recordTags) || body.recordTags.length !== body.records ||
@@ -103,17 +108,21 @@ export async function handleRecoveryRequest(storage, env, request) {
     }
     if (!ownsLock) return [409, {error: "operation_not_held"}];
     if (action === "/check") {
-      if (!operator || lock.phase !== body.phase || lock.generation !== generation ||
+      if ((!operator && !(verifier && ["verifying", "verified", "quarantined"].includes(lock.phase))) ||
+          lock.phase !== body.phase || lock.generation !== generation ||
           body.generation !== generation || head?.receiptHash !== body.receiptHash ||
           head?.sha256 !== body.sha256) return [409, {error: "restore_checkpoint_changed"}];
       return [200, {generation, phase: lock.phase, ...(lock.phase === "restoring" ? {checkpoint: head} : {})}];
     }
     if (action === "/transition") {
-      if (!operator || body.generation !== generation || lock.generation !== generation ||
+      if (maintainer || body.generation !== generation || lock.generation !== generation ||
           !head || body.sha256 !== head.sha256 || body.receiptHash !== head.receiptHash) {
         return [409, {error: "restore_checkpoint_changed"}];
       }
       if (typeof body.phase !== "string") return [400, {error: "invalid_restore_phase"}];
+      if (verifier !== (body.phase === "verified")) {
+        return [403, {error: "restore_transition_credential_mismatch"}];
+      }
       const phase = lock.phase ?? "locked";
       if (body.expectedPhase !== phase ||
           (body.phase !== restoreNext.get(phase) &&
@@ -125,12 +134,13 @@ export async function handleRecoveryRequest(storage, env, request) {
     }
     if (action === "/release") {
       if (maintainer && generation <= lock.generation) return [409, {error: "checkpoint_unpublished"}];
-      if (operator && !["verified", "aborted"].includes(body.disposition)) {
+      if (!maintainer && !["verified", "aborted"].includes(body.disposition)) {
         return [400, {error: "restore_disposition_required"}];
       }
-      if (operator && ((body.disposition === "verified" &&
-          (lock.phase !== "verified" || lock.generation !== generation)) ||
-          (body.disposition === "aborted" && !["locked", "quarantined"].includes(lock.phase ?? "locked")))) {
+      const restoreReleaseAllowed = verifier
+        ? lock.generation === generation && (body.disposition === "verified" ? lock.phase === "verified" : lock.phase === "quarantined")
+        : operator && body.disposition === "aborted" && (lock.phase ?? "locked") === "locked";
+      if (!maintainer && !restoreReleaseAllowed) {
         return [409, {error: "restore_release_not_allowed"}];
       }
       await tx.delete("active");

@@ -47,4 +47,4 @@ jobs:
           npm ci --no-audit --no-fund
           npm run build
           npm run db:migrate
-          B2C_PINGGY_FREE=1 timeout --kill-after=8s 150s node scripts/verify-protected-https.mts
+          B2C_LOCALHOST_RUN=1 timeout --kill-after=8s 150s node scripts/verify-protected-https.mts
