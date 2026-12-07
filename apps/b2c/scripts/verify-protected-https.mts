@@ -20,7 +20,7 @@ if (!database.local || process.env.B2C_DB_FIXTURES !== "disposable-loopback" ||
     [Boolean(clientPath), pinggy, localhostRun].filter(Boolean).length !== 1 || !/^[0-9a-f]{40}$/.test(revision)) {
   throw new Error("Protected HTTPS verification requires an isolated PostgreSQL fixture and a pinned revision");
 }
-const issuedUrl = localhostRun ? /https:\/\/[a-z0-9-]+\.lhr\.life(?=\s|$)/i :
+const issuedUrl = localhostRun ? /https:\/\/[a-z0-9-]+\.lhr\.life(?=[\s"]|$)/i :
   pinggy ? /https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)*\.pinggy-free\.link\b/i : /https:\/\/[a-z0-9-]+\.trycloudflare\.com\b/i;
 const tunnelProvider = localhostRun ? "localhost.run" : pinggy ? "pinggy-free" : "cloudflare-quick-tunnel";
 
@@ -58,9 +58,15 @@ const server = createServer((req, res) => {
 function tunnelOrigin(child: ChildProcess) {
   return new Promise<string>((resolve, reject) => {
     let recent = "";
-    const timer = setTimeout(() => reject(new Error("protected_https_url_unavailable")), 30_000);
+    function transportState() {
+      const forwarding = /remote forward success/i.test(recent) ? "accepted" :
+        /remote port forwarding failed|administratively prohibited/i.test(recent) ? "rejected" : "unconfirmed";
+      const session = /Authenticated to/i.test(recent) ? "authenticated" : "unconfirmed";
+      return `ssh=${session}:forwarding=${forwarding}:reported_https=${/https:\/\//i.test(recent)}`;
+    }
+    const timer = setTimeout(() => reject(new Error("protected_https_url_unavailable:" + transportState())), 30_000);
     function parse(chunk: Buffer) {
-      recent = (recent + chunk.toString("utf8")).slice(-8192);
+      recent = (recent + chunk.toString("utf8")).slice(-8192).replace(/\x1B\[[0-?]*[ -/]*[@-~]/g, "");
       const url = recent.match(issuedUrl)?.[0];
       if (url) {
         clearTimeout(timer);
@@ -80,7 +86,8 @@ function tunnelOrigin(child: ChildProcess) {
         /rate.limit|too many requests/i.test(recent) ? "rate_limit" :
         /failed to request quick Tunnel|failed to unmarshal quick Tunnel/i.test(recent) ? "quick_tunnel_request" :
         /context deadline exceeded|timed? out|timeout/i.test(recent) ? "timeout" : "unclassified";
-      reject(new Error("protected_https_client_stopped:" + reason + ":exit=" + code + (httpStatus ? ":http=" + httpStatus : "")));
+      reject(new Error("protected_https_client_stopped:" + reason + ":exit=" + code +
+        (httpStatus ? ":http=" + httpStatus : "") + ":" + transportState()));
     });
   });
 }
@@ -148,8 +155,8 @@ try {
     const knownHost = localhostRun
       ? pinnedSshHostKey(keyDirectory, host, port, "ed25519", "SHA256:pG6qrBxubYfWa1Zadu/V0NUgjEDiBds/7e2xzte/QNM")
       : pinnedSshHostKey(keyDirectory, host, port, "rsa", "SHA256:nFd5rfJMGuZXvfeRzJ/BtT3TfksAxTWMajcrHRcI7AM");
-    const destination = localhostRun ? ["nokey@" + host] : ["http@" + host, "x:https"];
-    tunnel = spawn("ssh", ["-F", "/dev/null", "-T", "-p", port, "-o", "BatchMode=yes",
+    const destination = localhostRun ? ["nokey@" + host, "--", "--output", "json"] : ["http@" + host, "x:https"];
+    tunnel = spawn("ssh", ["-v", "-F", "/dev/null", "-T", "-p", port, "-o", "BatchMode=yes",
       "-o", "PreferredAuthentications=none", "-o", "ForwardAgent=no", "-o", "ConnectTimeout=10",
       "-o", "StrictHostKeyChecking=yes", "-o", "GlobalKnownHostsFile=/dev/null",
       "-o", "UserKnownHostsFile=" + knownHost, "-o", "ExitOnForwardFailure=yes",
