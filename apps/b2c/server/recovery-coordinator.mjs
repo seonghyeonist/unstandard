@@ -61,6 +61,27 @@ export async function handleRecoveryRequest(storage, env, request) {
   const operator = matchesToken(header, env.RECOVERY_OPERATOR_TOKEN);
   const maintainer = matchesToken(header, env.RECOVERY_MAINTENANCE_TOKEN);
   const verifier = matchesToken(header, env.RECOVERY_VERIFIER_TOKEN);
+  if (action === "/write-admission") {
+    if (request.method !== "GET") return response(404, {error: "unknown_operation"});
+    const token = env.RECOVERY_ADMISSION_TOKEN;
+    if (typeof token !== "string" || !hash.test(token) || credentials.includes(token)) {
+      return response(503, {error: "authority_unconfigured"});
+    }
+    if (!matchesToken(header, token)) return response(401, {error: "unauthorized"});
+    const [status, data] = await storage.transaction(async (tx) => {
+      if (await tx.get("active")) return [409, {error: "recovery_write_paused"}];
+      const head = await tx.get("head");
+      if (!head || head.lineage !== env.RECOVERY_LINEAGE ||
+          !Number.isSafeInteger(head.generation) || head.generation < 1 ||
+          !hash.test(head.receiptHash ?? "") || !hash.test(head.sha256 ?? "") ||
+          !Array.isArray(head.recordTags)) return [503, {error: "authority_checkpoint_unavailable"}];
+      const receipt = await tx.get("receipt:" + head.generation);
+      if (receipt?.receiptHash !== head.receiptHash || receipt?.sha256 !== head.sha256 ||
+          receipt?.generation !== head.generation) return [503, {error: "authority_checkpoint_unavailable"}];
+      return [200, {lineage: head.lineage, generation: head.generation, receiptHash: head.receiptHash}];
+    });
+    return response(status, data);
+  }
   if (!operator && !maintainer && !verifier) return response(401, {error: "unauthorized"});
   if (request.method !== "POST" || !["/acquire", "/publish", "/check", "/transition", "/release"].includes(action)) {
     return response(404, {error: "unknown_operation"});

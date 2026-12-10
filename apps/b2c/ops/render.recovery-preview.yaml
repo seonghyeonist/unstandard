@@ -15,6 +15,18 @@ services:
         sync: false
       - key: B2C_AI_ENABLED
         value: "false"
+      - key: B2C_RECOVERY_ADMISSION_REQUIRED
+        value: "true"
+      - key: B2C_RECOVERY_ADMISSION_ORIGIN
+        sync: false
+      - key: B2C_RECOVERY_ADMISSION_TOKEN
+        sync: false
+      - key: B2C_RECOVERY_ADMISSION_LINEAGE
+        sync: false
+      - key: B2C_RECOVERY_ADMISSION_GENERATION
+        sync: false
+      - key: B2C_RECOVERY_ADMISSION_RECEIPT
+        sync: false
       - key: B2C_IDLE_CARD_SWEEP_MINUTES
         value: "30"
       - key: B2C_PAYMENT_MODE

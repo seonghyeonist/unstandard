@@ -11,30 +11,43 @@ import { nextPersonalCardAttempt, runPersonalCardJobs } from "./personal-card-wo
 import { createRepository } from "./repository.mts";
 import { createAiJobs } from "./ai-jobs.mts";
 import { syntheticAiProvider } from "./ai-provider.mts";
+import { createWriteAdmission } from "./write-admission.mts";
 
 export function createRuntime(env: NodeJS.ProcessEnv, platformIp?: (req: HttpRequest) => string | undefined, afterCardJob?: () => void) {
   const origin = env.B2C_ORIGIN;
   if (!origin) throw new Error("B2C_ORIGIN is required");
   const settings = env.B2C_PAYMENT_MODE ? loadPaymentConfig(env, !platformIp) : null;
   if (platformIp && !settings) throw new Error("Sandbox config required for the isolated hosted runtime");
+  const disposableLoopback = env.NODE_ENV !== "production" && env.B2C_DB_FIXTURES === "disposable-loopback" &&
+    !platformIp && env.B2C_BIND_HOST !== "0.0.0.0" && databaseTarget(env).local;
   const useAi = env.B2C_AI_ENABLED === "true" && env.B2C_AI_PROVIDER === "synthetic" &&
-    env.NODE_ENV !== "production" && env.B2C_DB_FIXTURES === "disposable-loopback" && !platformIp &&
-    env.B2C_BIND_HOST !== "0.0.0.0" && new URL(origin).protocol === "http:" && databaseTarget(env).local;
+    disposableLoopback && new URL(origin).protocol === "http:";
+  const writeAdmission = createWriteAdmission(env, disposableLoopback);
   const { pool, db } = connectDatabase(env);
   const ai = useAi ? createAiJobs(db, {provider: syntheticAiProvider,
     monthlyCents: Number(env.B2C_AI_MONTHLY_CENTS ?? 0), requestCapCents: Number(env.B2C_AI_REQUEST_CAP_CENTS ?? 0)}) : null;
   const payment = settings ? createPayments(db, settings.provider, settings.tokenKey, origin) : null;
   const rate = productRate(db, env.B2C_PRODUCT_RATE_KEY ?? settings?.tokenKey ?? randomBytes(32));
-  const recordFunnel = createFunnelRecorder(db, settings ? "sandbox" : "synthetic");
+  const record = createFunnelRecorder(db, settings ? "sandbox" : "synthetic");
+  const recordFunnel: typeof record = async (...args) => {
+    if (!await writeAdmission?.()) await record(...args);
+  };
   const handler = createAppHandler(createRepository(db), origin, {
     serveStatic: !platformIp,
+    writeAdmission,
     productRate: (scope, request) => rate(scope, platformIp ? platformIp(request) : request.socket.remoteAddress),
     recordFunnel,
     ai: ai ? {wake: () => afterCardJob?.()} : undefined,
-    runCardJob: (orderId) => runPersonalCardJobs(db, undefined, 1, undefined, orderId).finally(() => afterCardJob?.()),
-    payment: payment ? createPaymentHandler(payment, origin, platformIp, (orderId) => recordFunnel("checkout_open", orderId)) : undefined,
+    runCardJob: async (orderId) => {
+      if (!await writeAdmission?.()) {
+        await runPersonalCardJobs(db, undefined, 1, undefined, orderId).finally(() => afterCardJob?.());
+      }
+    },
+    payment: payment ? createPaymentHandler(payment, origin, platformIp,
+      (orderId) => recordFunnel("checkout_open", orderId), writeAdmission) : undefined,
   });
   return { pool, handler, async sweepCardJobs() {
+    if (await writeAdmission?.()) return null;
     await runPersonalCardJobs(db);
     const [card, report] = await Promise.all([nextPersonalCardAttempt(db), ai?.sweep() ?? null]);
     return card === null ? report : report === null ? card : Math.min(card, report);

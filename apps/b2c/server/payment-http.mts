@@ -4,6 +4,7 @@ import { InvalidWebhook, sku, uuidPattern } from "./payment-provider.mts";
 import { normalizeEmail, PaymentError, proofDigest, purchaseCookie, purchaseToken, tokenPattern, type Payments } from "./payments.mts";
 import { json } from "./response.mts";
 import { digestToken } from "./session.mts";
+import type { WriteAdmission } from "./write-admission.mts";
 
 const minute = 60_000;
 const webhook = "/api/b2c/webhooks/polar";
@@ -43,7 +44,12 @@ async function readObject(req: HttpRequest): Promise<Record<string, unknown>> {
   }
 }
 
-export function createPaymentHandler(payment: Payments, origin: string, platformIp?: (req: HttpRequest) => string | undefined, onCheckoutOpen?: (orderId: string) => Promise<void>) {
+export function createPaymentHandler(payment: Payments, origin: string, platformIp?: (req: HttpRequest) => string | undefined,
+  onCheckoutOpen?: (orderId: string) => Promise<void>, writeAdmission?: WriteAdmission) {
+  async function admit() {
+    const denied = await writeAdmission?.();
+    if (denied) throw new PaymentError(503, denied);
+  }
   return async (req: HttpRequest, res: HttpResponse, path: string) => {
     if (!routes.has(path)) return false;
     try {
@@ -61,7 +67,10 @@ export function createPaymentHandler(payment: Payments, origin: string, platform
         const body = await readBody(req, 256 * 1024);
         try {
           const event = await payment.provider.verifyWebhook(body, headers);
-          if (event) await payment.ingest(event);
+          if (event) {
+            await admit();
+            await payment.ingest(event);
+          }
         } catch (error) {
           if (error instanceof InvalidWebhook) throw new PaymentError(401, "invalid_signature_or_envelope");
           throw error;
@@ -71,6 +80,7 @@ export function createPaymentHandler(payment: Payments, origin: string, platform
       }
 
       if (req.headers.origin !== origin) throw new PaymentError(403, "origin");
+      await admit();
       const ip = platformIp ? platformIp(req) : req.socket.remoteAddress;
       if (!ip || !isIP(ip)) throw new PaymentError(503, "rate_limit_unavailable");
       const owner = proofDigest(req.headers.cookie);

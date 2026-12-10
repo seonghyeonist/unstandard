@@ -21,14 +21,21 @@ test("external authority serializes operations, retains crashed holders, and rej
   const operator = "a".repeat(64);
   const maintainer = "b".repeat(64);
   const verifier = "c".repeat(64);
+  const admission = "f".repeat(64);
   const env = {RECOVERY_LINEAGE: lineage, RECOVERY_OPERATOR_TOKEN: operator,
-    RECOVERY_MAINTENANCE_TOKEN: maintainer, RECOVERY_VERIFIER_TOKEN: verifier};
+    RECOVERY_MAINTENANCE_TOKEN: maintainer, RECOVERY_VERIFIER_TOKEN: verifier, RECOVERY_ADMISSION_TOKEN: admission};
+  const readAdmission = (token, credentials = env) => handleRecoveryRequest(storage, credentials,
+    new Request("https://coordinator.example/write-admission", {headers: {authorization: "Bearer " + token}}));
   const request = async (action, token, operationId, body, credentials = env) => {
     const reply = await handleRecoveryRequest(storage, credentials, new Request("https://coordinator.example/" + action,
       {method: "POST", headers: {authorization: "Bearer " + token}, body: JSON.stringify({lineage, operationId, ...body})}));
     return {status: reply.status, body: await reply.json()};
   };
   const write = randomUUID();
+  assert.equal((await readAdmission(operator)).status, 401);
+  assert.equal((await readAdmission(admission, {...env, RECOVERY_ADMISSION_TOKEN: operator})).status, 503);
+  assert.equal((await readAdmission(admission)).status, 503);
+  assert.equal((await request("acquire", admission, write, {generation: 0})).status, 401);
   for (const value of [undefined, operator, maintainer]) {
     assert.equal((await request("acquire", maintainer, write, {generation: 0},
       {...env, RECOVERY_VERIFIER_TOKEN: value})).status, 503);
@@ -57,6 +64,10 @@ test("external authority serializes operations, retains crashed holders, and rej
   assert.equal((await request("publish", maintainer, write, {...payload, encryptedLedger: "a".repeat(64), generation: 0})).status, 409);
   assert.equal((await request("publish", maintainer, write, {...payload, sha256: "c".repeat(64), generation: 1})).status, 409);
   assert.equal((await request("release", maintainer, write)).status, 200);
+  const writable = await readAdmission(admission);
+  assert.equal(writable.status, 200);
+  assert.equal(writable.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await writable.json(), {lineage, generation: 1, receiptHash});
   assert.equal((await request("acquire", operator, restore, {generation: 0})).status, 409);
   assert.equal((await request("acquire", operator, restore, {generation: 1, receiptHash: "e".repeat(64)})).status, 409);
   const contenders = await Promise.all([restore, other].map((id) => request("acquire", operator, id, {generation: 1, receiptHash})));
