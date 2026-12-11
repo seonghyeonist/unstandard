@@ -86,6 +86,8 @@ test("PG17 fences a real replay transaction and rolls back if the external grant
       grant select on all tables in schema b2c_recovery, b2c_migration, b2c to ${role};
       grant delete on b2c.rooms, b2c.recovery_tokens to ${role};
       grant update (payload, finished_at, lease_until) on b2c.jobs to ${role};
+      grant usage on schema b2c to ${writer};
+      grant select (order_id, expires_at), update (expires_at) on b2c.rooms to ${writer};
     `);
     await admin.query(`insert into b2c.orders (id, request_key, sku, usd_cents, price_id)
       select id, id, 'fixture', 899, 'fixture' from unnest($1::uuid[]) ids(id)`, [fixtureIds]);
@@ -98,11 +100,22 @@ test("PG17 fences a real replay transaction and rolls back if the external grant
       values ($1, 'fixture.settled', $1, $2, now())`, [deleted, deleted]);
     await client.connect();
     await oldWriter.connect();
+    oldWriter.on("error", () => {}); // This synthetic app connection will be terminated by the operator.
+    const savedExpiry = async () => (await admin.query("select expires_at from b2c.rooms where order_id = $1",
+      [control])).rows[0].expires_at;
+    const controlExpiry = await savedExpiry();
+    await oldWriter.query("begin");
+    assert.equal((await oldWriter.query("update b2c.rooms set expires_at = clock_timestamp() where order_id = $1",
+      [control])).rowCount, 1);
     const allow = async () => {};
     await assert.rejects(replayOnRecoverySession(client, approval, deletedIds, allow), /recovery_writers_still_connected_or_authorized/);
     await admin.query("revoke connect on database unstandard_b2c from public");
     await assert.rejects(replayOnRecoverySession(client, approval, deletedIds, allow), /recovery_writers_still_connected_or_authorized/);
-    await oldWriter.end();
+    const disconnected = new Promise<void>(resolve => oldWriter.once("end", resolve));
+    const {rows: [session]} = await oldWriter.query("select pg_backend_pid() as pid");
+    assert.equal((await admin.query("select pg_terminate_backend($1, 2000) as stopped", [session.pid])).rows[0].stopped, true);
+    await disconnected;
+    assert.deepEqual(await savedExpiry(), controlExpiry);
     await assert.rejects(restartedWriter.connect(), {code: "42501"});
 
     await admin.end();
@@ -158,6 +171,7 @@ test("PG17 fences a real replay transaction and rolls back if the external grant
       await cleanup.query("delete from b2c.orders where id = any($1::uuid[])", [fixtureIds]);
       await cleanup.query("drop schema if exists b2c_recovery cascade");
       await cleanup.query(`drop owned by ${role}`);
+      await cleanup.query(`drop owned by ${writer}`);
       await cleanup.query(`drop role if exists ${role}, ${writer}`);
     } finally {
       await cleanup.end();

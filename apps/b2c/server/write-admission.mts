@@ -4,10 +4,14 @@ const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 export type WriteAdmission = () => Promise<"recovery_write_paused" | "recovery_authority_unavailable" | null>;
 
 export function createWriteAdmission(env: NodeJS.ProcessEnv, disposableLoopback: boolean): WriteAdmission | undefined {
+  const required = env.B2C_RECOVERY_ADMISSION_REQUIRED;
+  if (required !== undefined && required !== "true" && required !== "false") {
+    throw new Error("invalid_recovery_write_admission");
+  }
   const {B2C_RECOVERY_ADMISSION_ORIGIN: origin, B2C_RECOVERY_ADMISSION_TOKEN: token,
     B2C_RECOVERY_ADMISSION_LINEAGE: lineage, B2C_RECOVERY_ADMISSION_GENERATION: generation,
     B2C_RECOVERY_ADMISSION_RECEIPT: receiptHash} = env;
-  if (env.B2C_RECOVERY_ADMISSION_REQUIRED !== "true" &&
+  if (required !== "true" &&
       [origin, token, lineage, generation, receiptHash].every(value => value === undefined)) return;
   const number = Number(generation);
   if (!origin || !hash.test(token ?? "") || !uuid.test(lineage ?? "") || !hash.test(receiptHash ?? "") ||
