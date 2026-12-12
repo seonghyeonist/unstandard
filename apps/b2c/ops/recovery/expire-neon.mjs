@@ -72,6 +72,11 @@ export function neonAuthority({org, run, organizationKey, bindings}, request = f
   async function read(recoverable) {
     const params = new URLSearchParams({org_id: org, limit: "2", recoverable: String(recoverable)});
     const data = await (await call(base + "?" + params, "GET")).json();
+    for (const missing of [data.unavailable_project_ids, data.unavailable]) {
+      if (missing !== undefined && (!Array.isArray(missing) || missing.length > 0)) {
+        throw Error("incomplete_neon_inventory");
+      }
+    }
     if (!Array.isArray(data.projects) || data.projects.length >= 2 || data.pagination?.cursor) {
       throw Error("unsafe_neon_inventory");
     }

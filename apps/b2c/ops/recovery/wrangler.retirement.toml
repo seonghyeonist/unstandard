@@ -1,0 +1,14 @@
+# Separate synthetic-only account. No public endpoint or app binding.
+name = "unstandard-synthetic-retirement"
+main = "retirement-worker.mjs"
+compatibility_date = "2026-11-01"
+workers_dev = false
+preview_urls = false
+
+[[durable_objects.bindings]]
+name = "RETIREMENT"
+class_name = "Retirement"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Retirement"]

@@ -73,3 +73,42 @@ test("HTTP adapter rechecks the binding and reconciles a lost response", async (
   assert.deepEqual(requests.filter(([method]) => method === "DELETE"), [["DELETE", "/api/v2/projects/example-1"]]);
   assert.equal(requests.length, 7);
 });
+test("partial HTTP 200 inventory cannot authorize a delete", async () => {
+  for (const field of ["unavailable_project_ids", "unavailable"]) {
+    const a = neonAuthority({org, run, organizationKey: "fixture"}, async () =>
+      Response.json({projects: [p], [field]: ["unavailable-project"]}));
+    await assert.rejects(expireNeon(lease, a, clock), /incomplete_neon_inventory/);
+  }
+});
+
+import {NeonRetirement} from "../ops/recovery/neon-retirement.mjs";
+test("alarm and pinned identity survive loss of the creating process", async t => {
+  const state = new Map();
+  const storage = {
+    get: k => state.get(k), put: (k,v) => state.set(k,v),
+    setAlarm: v => state.set("alarm", v), getAlarm: () => state.get("alarm"),
+    deleteAlarm: () => state.delete("alarm"), transaction: fn => fn(storage),
+  };
+  const env = {SYNTHETIC_ORG: org, REHEARSAL_ID: run, SYNTHETIC_ORG_KEY: "fixture"};
+  let current = start;
+  let exists = false;
+  let retired = false;
+  t.mock.method(Date, "now", () => current);
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (options.method === "DELETE") {
+      assert.equal(state.get("project"), p.id);
+      retired = true;
+      throw Error("lost");
+    }
+    const match = new URL(url).searchParams.get("recoverable") === String(retired);
+    return Response.json({projects: exists && match ? [p] : []});
+  });
+  const armed = await new NeonRetirement({storage}, env).arm();
+  assert.equal(storage.getAlarm(), armed.due);
+  await assert.rejects(new NeonRetirement({storage}, env).arm(), /already_armed/);
+  exists = true;
+  current = armed.due;
+  await new NeonRetirement({storage}, env).alarm();
+  assert.equal(state.get("result").state, "recoverable");
+  assert.equal(storage.getAlarm(), undefined);
+});
