@@ -70,6 +70,34 @@ export function neonAuthority({org, run, organizationKey, bindings}, request = f
     if (!response.ok) throw Error("neon_http_" + response.status);
     return response;
   }
+  // An org key selects its own organization, regardless of the query filter.
+  // Authenticate before reading even an empty project list. Repeat in each alarm.
+  let verified = false;
+  async function metadata(path) {
+    const response = await call(new URL("/api/v2/" + path, base).href, "GET");
+    if (response.status !== 200) throw Error("unconfirmed_neon_identity");
+    return response.json();
+  }
+  async function verifyScope() {
+    if (!/^org-[a-z0-9-]{1,56}$/.test(org) || !/^[a-f0-9]{32}$/.test(run) ||
+        (await metadata("auth"))?.auth_method !== "api_key_org") {
+      throw Error("invalid_neon_key_scope");
+    }
+    const {organizations} = await metadata("users/me/organizations");
+    const owner = organizations?.[0];
+    if (!Array.isArray(organizations) || organizations.length !== 1 || owner?.id !== org ||
+        typeof owner.name !== "string" || !/^unstandard-synthetic-[0-9]{8}-[a-f0-9]{32}$/.test(owner.name) ||
+        !owner.name.endsWith("-" + run) ||
+        (!bindings && owner.plan !== "free")) throw Error("invalid_neon_organization");
+    // Before provisioning there must be one dedicated, non-project key.
+    // Later key rotation must not strand an already armed deletion.
+    if (!bindings) {
+      const keys = await metadata("organizations/" + org + "/api_keys");
+      if (!Array.isArray(keys) || keys.length !== 1 || !Number.isSafeInteger(keys[0]?.id) ||
+          keys[0].id <= 0 || keys[0].project_id !== undefined) throw Error("invalid_neon_key_scope");
+    }
+    verified = true;
+  }
   async function read(recoverable) {
     const params = new URLSearchParams({org_id: org, limit: "2", recoverable: String(recoverable)});
     const projects = [];
@@ -101,6 +129,7 @@ export function neonAuthority({org, run, organizationKey, bindings}, request = f
   return {
     org, run,
     async inventory() {
+      if (!verified) await verifyScope();
       const active = await read(false);
       const recoverable = await read(true);
       return {active, recoverable, complete: true};

@@ -5,6 +5,16 @@ import {expireNeon, neonAuthority} from "../ops/recovery/expire-neon.mjs";
 const start = Date.UTC(2026, 11, 12);
 const run = "a".repeat(32);
 const org = "org-synthetic";
+const owner = {id: org, name: "unstandard-synthetic-20261212-" + run, plan: "free"};
+function identity(url, overrides = {}) {
+  const result = {
+    "/api/v2/auth": {auth_method: "api_key_org"},
+    "/api/v2/users/me/organizations": {organizations: [owner]},
+    ["/api/v2/organizations/" + org + "/api_keys"]: [{id: 1}],
+    ...overrides,
+  }[new URL(url).pathname];
+  return result && Response.json(result);
+}
 const lease = {start, run, org, createBy: start + 60000, due: start + 72000000};
 const clock = {now: () => lease.due, sleep: async () => {}};
 const p = {org_id: org, id: "example-1", pg_version: 17,
@@ -58,6 +68,8 @@ test("HTTP adapter rechecks the binding and reconciles a lost response", async (
   let deleted = false;
   const requests = [];
   const authority = neonAuthority({org, run, bindings, organizationKey: "fixture"}, async (url, options) => {
+    const info = identity(url);
+    if (info) return info;
     const u = new URL(url);
     requests.push([options.method, u.pathname]);
     if (options.method === "DELETE") {
@@ -75,8 +87,8 @@ test("HTTP adapter rechecks the binding and reconciles a lost response", async (
 });
 test("partial HTTP 200 inventory cannot authorize a delete", async () => {
   for (const field of ["unavailable_project_ids", "unavailable"]) {
-    const a = neonAuthority({org, run, organizationKey: "fixture"}, async () =>
-      Response.json({projects: [p], [field]: ["unavailable-project"]}));
+    const a = neonAuthority({org, run, organizationKey: "fixture"}, async url =>
+      identity(url) ?? Response.json({projects: [p], [field]: ["unavailable-project"]}));
     await assert.rejects(expireNeon(lease, a, clock), /incomplete_neon_inventory/);
   }
 });
@@ -100,6 +112,8 @@ test("alarm and pinned identity survive loss of the creating process", async t =
       retired = true;
       throw Error("lost");
     }
+    const info = identity(url);
+    if (info) return info;
     const match = new URL(url).searchParams.get("recoverable") === String(retired);
     return Response.json({projects: exists && match ? [p] : []});
   });
@@ -153,6 +167,8 @@ test("a singleton Neon cursor requires a complete empty tail in both inventories
     {projects: [], pagination: {cursor}}, {projects: [], pagination: {}}]) {
     const calls = [];
     const adapter = neonAuthority({org, run, organizationKey: "fixture"}, async url => {
+      const info = identity(url);
+      if (info) return info;
       const params = new URL(url).searchParams;
       assert.equal(params.get("org_id"), org);
       calls.push([params.get("recoverable"), params.get("cursor")]);
@@ -166,4 +182,44 @@ test("a singleton Neon cursor requires a complete empty tail in both inventories
     }
     assert.deepEqual(calls, [["false", null], ["true", null], ["true", cursor]]);
   }
+});
+
+test("wrong Neon identity cannot arm even when both project lists would be empty", async () => {
+  const path = "/api/v2/organizations/" + org + "/api_keys";
+  for (const overrides of [
+    {"/api/v2/auth": {auth_method: "api_key_user"}},
+    ...[[owner, owner], [], ...[{plan: "launch"}, {id: "org-other"}, {name: "other"}]
+      .map(change => [{...owner, ...change}])].map(organizations => ({"/api/v2/users/me/organizations": {organizations}})),
+    {[path]: [{id: 2, project_id: "other"}]}, {[path]: []}, {[path]: [{id: 1}, {id: 2}]},
+  ]) {
+    let projects = 0;
+    const job = new NeonRetirement({storage: {}},
+      {SYNTHETIC_ORG: org, REHEARSAL_ID: run, SYNTHETIC_ORG_KEY: "fixture"}, async url => {
+        if (new URL(url).pathname === "/api/v2/projects") projects++;
+        return identity(url, overrides) ?? Response.json({projects: []});
+      });
+    await assert.rejects(job.arm(), /invalid_neon_(organization|key_scope)/);
+    assert.equal(projects, 0);
+  }
+});
+
+test("a replacement key from a different organization cannot read or delete on alarm", async () => {
+  const state = new Map([["lease", lease]]);
+  const storage = {
+    get: k => state.get(k), put: (k, v) => state.set(k, v),
+    setAlarm: v => state.set("alarm", v), transaction: fn => fn(storage),
+  };
+  const calls = [];
+  const job = new NeonRetirement({storage},
+    {SYNTHETIC_ORG: org, REHEARSAL_ID: run, SYNTHETIC_ORG_KEY: "fixture"}, async (url, options) => {
+      calls.push([options.method, new URL(url).pathname]);
+      return identity(url, {"/api/v2/users/me/organizations": {organizations: [{...owner, id: "org-other"}]}});
+    });
+  const now = Date.now();
+  state.set("lease", {...lease, start: now - 600000, createBy: now - 300000, due: now});
+  await job.alarm();
+  assert.deepEqual(calls, [["GET", "/api/v2/auth"], ["GET", "/api/v2/users/me/organizations"]]);
+  assert.equal(state.get("lastFailure").round, 1);
+  assert.ok(state.get("alarm") > now);
+  assert.equal(state.has("result"), false);
 });

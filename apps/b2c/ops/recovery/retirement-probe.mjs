@@ -8,6 +8,12 @@ export class Retirement extends Base {
     if (env.SYNTHETIC_ORG_KEY || env.SYNTHETIC_ORG !== "org-mock") throw Error("probe_only");
     super(ctx, {...env, SYNTHETIC_ORG_KEY: "mock"});
     this.provider = async (url, options) => {
+      const path = new URL(url).pathname;
+      if (path === "/api/v2/auth") return Response.json({auth_method: "api_key_org"});
+      if (path === "/api/v2/users/me/organizations") return Response.json({organizations: [{
+        id: "org-mock", plan: "free", name: "unstandard-synthetic-20261212-" + env.REHEARSAL_ID,
+      }]});
+      if (path === "/api/v2/organizations/org-mock/api_keys") return Response.json([{id: 1}]);
       const lease = await ctx.storage.get("lease");
       const id = "mock-" + env.REHEARSAL_ID;
       if (options.method === "DELETE") {
