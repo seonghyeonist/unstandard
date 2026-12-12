@@ -57,7 +57,7 @@ export function neonAuthority({org, run, organizationKey, bindings}, request = f
   async function call(url, method) {
     let response;
     try {
-      response = await request(url, {method, redirect: "error", signal: AbortSignal.timeout(8000),
+      response = await request(url, {method, redirect: "manual", signal: AbortSignal.timeout(8000),
         headers: {authorization: "Bearer " + organizationKey, accept: "application/json"}});
     } catch {
       if (method === "DELETE") throw Object.assign(Error("delete_unknown"), {code: "outcome_unknown"});

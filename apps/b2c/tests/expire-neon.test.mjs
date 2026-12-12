@@ -64,7 +64,7 @@ test("HTTP adapter rechecks the binding and reconciles a lost response", async (
       deleted = true;
       throw Error("lost");
     }
-    assert.equal(options.redirect, "error");
+    assert.equal(options.redirect, "manual");
     assert.equal(u.searchParams.get("org_id"), org);
     return Response.json({projects: u.searchParams.get("recoverable") === String(deleted) ? [p] : []});
   });
@@ -111,4 +111,11 @@ test("alarm and pinned identity survive loss of the creating process", async t =
   await new NeonRetirement({storage}, env).alarm();
   assert.equal(state.get("result").state, "recoverable");
   assert.equal(storage.getAlarm(), undefined);
+});
+test("Workers fetch never follows a provider redirect", async () => {
+  const a = neonAuthority({org, run, organizationKey: "fixture"}, async (_, options) => {
+    assert.equal(options.redirect, "manual");
+    return Response.redirect("https://example.invalid/", 307);
+  });
+  await assert.rejects(expireNeon(lease, a, clock), /neon_http_307/);
 });
