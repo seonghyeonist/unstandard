@@ -12,3 +12,18 @@ class_name = "Retirement"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Retirement"]
+
+# Render a per-run config outside git. Replace the queue name in BOTH places
+# and supply the pre-created KV namespace ID. See README for secrets.
+[vars]
+CONTROL_QUEUE = "replace-retirement-queue"
+
+[[queues.consumers]]
+queue = "replace-retirement-queue"
+max_batch_size = 1
+max_batch_timeout = 1
+max_retries = 2
+
+[[kv_namespaces]]
+binding = "REPLIES"
+id = "REPLACE_WITH_REPLY_NAMESPACE_ID"

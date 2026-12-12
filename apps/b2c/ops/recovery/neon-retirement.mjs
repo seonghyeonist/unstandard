@@ -3,7 +3,8 @@
 import {expireNeon, neonAuthority} from "./expire-neon.mjs";
 
 export class NeonRetirement {
-  constructor(ctx, env) {
+  constructor(ctx, env, request) {
+    this.request = request;
     this.storage = ctx.storage;
     this.env = env;
   }
@@ -13,7 +14,7 @@ export class NeonRetirement {
     const {SYNTHETIC_ORG: org, REHEARSAL_ID: run, SYNTHETIC_ORG_KEY: organizationKey} = this.env;
     const start = Date.now();
     const lease = {org, run, start, createBy: start + 300000, due: start + 20 * 3600000};
-    const authority = neonAuthority({org, run, organizationKey});
+    const authority = neonAuthority({org, run, organizationKey}, this.request);
     await expireNeon(lease, authority);
     const {active, recoverable} = await authority.inventory();
     if (active.length || recoverable.length) throw Error("neon_organization_not_empty");
@@ -74,7 +75,7 @@ export class NeonRetirement {
       lookup: () => this.storage.get("project"),
     };
     const authority = neonAuthority({org: this.env.SYNTHETIC_ORG, run: this.env.REHEARSAL_ID,
-      organizationKey: this.env.SYNTHETIC_ORG_KEY, bindings});
+      organizationKey: this.env.SYNTHETIC_ORG_KEY, bindings}, this.request);
     try {
       const result = await expireNeon(lease, authority);
       if (result.state !== "recoverable") throw Error("neon_retirement_unverified");

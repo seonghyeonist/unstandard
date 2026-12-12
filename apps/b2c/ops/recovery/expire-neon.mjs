@@ -17,7 +17,8 @@ export async function expireNeon(lease, authority, {
   let pinned;
   let confirmations = 0;
   let attempts = 0;
-  for (let i = 0; i < 12; i++) {
+  // At most 11 × 4 list requests and 3 deletes per alarm.
+  for (let i = 0; i < 11; i++) {
     if (i) await sleep(5000);
     // Complete, authenticated active and recoverable lists. Never infer
     // deletion from an empty result, a 404, or the DELETE response itself.
@@ -71,16 +72,30 @@ export function neonAuthority({org, run, organizationKey, bindings}, request = f
   }
   async function read(recoverable) {
     const params = new URLSearchParams({org_id: org, limit: "2", recoverable: String(recoverable)});
-    const data = await (await call(base + "?" + params, "GET")).json();
-    for (const missing of [data.unavailable_project_ids, data.unavailable]) {
-      if (missing !== undefined && (!Array.isArray(missing) || missing.length > 0)) {
+    const projects = [];
+    // A cursor marks the last row, even if that was the only project.
+    // A singleton may have one trailing empty page. Never skip a cursor.
+    for (let page = 0; page < 2; page++) {
+      const response = await call(base + "?" + params, "GET");
+      if (response.status !== 200) throw Error("incomplete_neon_inventory");
+      const data = await response.json();
+      for (const missing of [data.unavailable_project_ids, data.unavailable]) {
+        if (missing !== undefined && (!Array.isArray(missing) || missing.length > 0)) {
+          throw Error("incomplete_neon_inventory");
+        }
+      }
+      if (!Array.isArray(data.projects) || projects.length + data.projects.length >= 2) {
+        throw Error("unsafe_neon_inventory");
+      }
+      projects.push(...data.projects);
+      if (data.pagination === undefined) return projects;
+      const cursor = data.pagination?.cursor;
+      if (!data.projects.length || typeof cursor !== "string" || !cursor) {
         throw Error("incomplete_neon_inventory");
       }
+      params.set("cursor", cursor);
     }
-    if (!Array.isArray(data.projects) || data.projects.length >= 2 || data.pagination?.cursor) {
-      throw Error("unsafe_neon_inventory");
-    }
-    return data.projects;
+    throw Error("incomplete_neon_inventory");
   }
   let bound;
   return {

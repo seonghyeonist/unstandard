@@ -146,3 +146,24 @@ test("private finish preserves the emergency deadline across early failures", as
   state.set("result", result);
   assert.deepEqual(await job.finish(run), result);
 });
+
+test("a singleton Neon cursor requires a complete empty tail in both inventories", async () => {
+  const cursor = "2026-12-12T01:02:03.456789+00:00";
+  for (const tail of [{projects: []}, {projects: [p]}, {projects: [], unavailable: ["x"]},
+    {projects: [], pagination: {cursor}}, {projects: [], pagination: {}}]) {
+    const calls = [];
+    const adapter = neonAuthority({org, run, organizationKey: "fixture"}, async url => {
+      const params = new URL(url).searchParams;
+      assert.equal(params.get("org_id"), org);
+      calls.push([params.get("recoverable"), params.get("cursor")]);
+      if (params.get("recoverable") === "false") return Response.json({projects: []});
+      return Response.json(params.has("cursor") ? tail : {projects: [p], pagination: {cursor}});
+    });
+    if (Object.keys(tail).length === 1 && !tail.projects.length) {
+      assert.deepEqual(await adapter.inventory(), list([], [p]));
+    } else {
+      await assert.rejects(adapter.inventory(), /neon_inventory/);
+    }
+    assert.deepEqual(calls, [["false", null], ["true", null], ["true", cursor]]);
+  }
+});
