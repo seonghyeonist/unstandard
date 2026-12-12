@@ -15,6 +15,7 @@ import { servePersonalCard } from "./personal-card-page.mts";
 import { serveCheckout } from "./checkout.mts";
 import { landingPolicy, renderLanding } from "../src/landing.mjs";
 import { isAiGoal } from "./ai-jobs.mts";
+import type { WriteAdmission } from "./write-admission.mts";
 
 const root = new URL("../dist/", import.meta.url);
 const assets = new Map([
@@ -64,6 +65,7 @@ type AppOptions = {
   productRate?: (scope: ProductRateScope, request: HttpRequest) => Promise<number>;
   runCardJob?: (orderId: string) => Promise<void>;
   ai?: {wake: () => void};
+  writeAdmission?: WriteAdmission;
 };
 
 export function createAppHandler(repository: Repository, origin: string, options: AppOptions = {}) {
@@ -118,6 +120,11 @@ export function createAppHandler(repository: Repository, origin: string, options
       }
       if (isWrite && req.headers.origin !== expectedOrigin.origin) return json(res, 403, {error: "origin"});
       const digest = readSessionCookie(req.headers.cookie);
+      if (!inviteClaim && !digest) return json(res, 401, {error: "unauthenticated"});
+      if (isWrite && options.writeAdmission) {
+        const denied = await options.writeAdmission();
+        if (denied) return json(res, 503, {error: denied});
+      }
       const scope = inviteClaim ? "invite-claim" : invite ? "invite-create" :
         cardInput ? "card-input" : pair?.[1] ? "pair-write" : null;
       if (scope && options.productRate && (inviteClaim || digest)) {

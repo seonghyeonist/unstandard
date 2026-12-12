@@ -1,6 +1,6 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "git": {"deploymentEnabled": {"pivot/b2c-v4-product-acceleration": false}},
+  "git": {"deploymentEnabled": {"pivot/b2c-v4-product-acceleration": false, "pivot/p7-p9-recovery": false}},
   "framework": null,
   "buildCommand": "npm run build",
   "installCommand": "npm ci",

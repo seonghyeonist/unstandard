@@ -36,6 +36,7 @@ import { generatePersonalCard } from "../server/personal-card.mts";
 import { runPaymentJobs } from "../server/payment-worker.mts";
 import { createPayments, type MailSink } from "../server/payments.mts";
 import { createRepository } from "../server/repository.mts";
+import type { WriteAdmission } from "../server/write-admission.mts";
 
 if (!databaseTarget().local || process.env.B2C_DB_FIXTURES !== "disposable-loopback") {
   throw new Error("Payment integration tests require the disposable loopback runner");
@@ -83,13 +84,14 @@ after(async () => {
   await pool.end();
 });
 
-async function app(f: ReturnType<typeof fixture>, payment = f.payment, fixedIp = false, ai?: {wake: () => void}) {
+async function app(f: ReturnType<typeof fixture>, payment = f.payment, fixedIp = false, ai?: {wake: () => void},
+  writeAdmission?: WriteAdmission) {
   const origin = "http://localhost";
   const server = createAppServer(createRepository(db, f.clock), origin, {
     ai,
     payment: createPaymentHandler(payment, origin,
       (req) => fixedIp ? "127.0.0.1" : req.headers["x-test-ip"]?.toString(),
-      (orderId) => createFunnelRecorder(db, "synthetic")("checkout_open", orderId)),
+      (orderId) => createFunnelRecorder(db, "synthetic")("checkout_open", orderId), writeAdmission),
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -147,6 +149,41 @@ function adjustment(f: ReturnType<typeof fixture>, transactionId: string, overri
   return { id: randomUUID(), type: "adjustment.updated", occurredAt: f.clock(),
     adjustment: { transactionId, action: "refund", status: "approved", type: "full", currency: "USD", ...override } };
 }
+
+test("recovery pause leaves signed payment events retryable and blocks the standalone worker", async () => {
+  const f = fixture();
+  let denied: Awaited<ReturnType<WriteAdmission>> = null;
+  const admission: WriteAdmission = async () => denied;
+  const api = await app(f, f.payment, false, undefined, admission);
+  const purchase = await api.order();
+  const paid = await api.completed(purchase.orderId, purchase.transactionId);
+  const history = () => db.select().from(paymentEvents).where(eq(paymentEvents.orderId, purchase.orderId));
+  const paidState = () => db.select({state: orders.state}).from(orders).where(eq(orders.id, purchase.orderId));
+  denied = "recovery_write_paused";
+  const blocked = await api.postEvent(paid);
+  assert.equal(blocked.status, 503);
+  assert.deepEqual(blocked.body, {error: denied});
+  assert.equal((await api.postEvent(paid, "invalid")).status, 401);
+  const pendingJobs = await db.select().from(jobs).where(eq(jobs.orderId, purchase.orderId));
+  await assert.rejects(runPaymentJobs(db, f.payment, async () => assert.fail("mail sent while paused"),
+    1, admission), /recovery_write_paused/);
+  assert.deepEqual(await db.select().from(jobs).where(eq(jobs.orderId, purchase.orderId)), pendingJobs);
+  assert.deepEqual(await history(), []);
+  assert.deepEqual(await paidState(), [{state: "pending"}]);
+  denied = "recovery_authority_unavailable";
+  const unavailable = await api.postEvent(paid);
+  assert.equal(unavailable.status, 503);
+  assert.deepEqual(unavailable.body, {error: denied});
+  denied = null;
+  assert.equal((await api.postEvent(paid)).status, 200);
+  assert.equal((await api.postEvent(paid)).status, 200);
+  assert.equal((await history()).length, 1);
+  assert.deepEqual(await paidState(), [{state: "paid"}]);
+  const claim = await api.call("/orders/claim", {orderId: purchase.orderId}, {cookie: purchase.proof});
+  assert.equal(claim.status, 200);
+  assert.ok(claim.cookie);
+  assert.equal((await api.call(card, undefined, {cookie: claim.cookie})).status, 202);
+});
 
 test("order ownership, idempotency, concurrent checkout and claim, exact 14-day room", async () => {
   const f = fixture();

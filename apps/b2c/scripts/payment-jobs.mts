@@ -1,9 +1,10 @@
 import { stat, writeFile } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
-import { connectDatabase } from "../db/client.mts";
+import { connectDatabase, databaseTarget } from "../db/client.mts";
 import { loadPaymentConfig } from "../server/payment-config.mts";
 import { createPayments } from "../server/payments.mts";
 import { runPaymentJobs } from "../server/payment-worker.mts";
+import { createWriteAdmission } from "../server/write-admission.mts";
 import { allowWrites, required, summarize } from "./sandbox-helpers.mts";
 
 await summarize("sandbox_payment_jobs", async () => {
@@ -13,6 +14,8 @@ await summarize("sandbox_payment_jobs", async () => {
   const target = await stat(sink);
   if (!target.isDirectory() || (target.mode & 0o077) !== 0) throw new Error("private_mail_sink_required");
   const config = loadPaymentConfig(process.env, true);
+  const writeAdmission = createWriteAdmission(process.env, process.env.NODE_ENV !== "production" &&
+    process.env.B2C_DB_FIXTURES === "disposable-loopback" && databaseTarget().local);
   const { db, pool } = connectDatabase();
   try {
     return await runPaymentJobs(db, createPayments(db, config.provider, config.tokenKey, config.origin), async (message) => {
@@ -21,7 +24,7 @@ await summarize("sandbox_payment_jobs", async () => {
       } catch (error) {
         if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
       }
-    });
+    }, undefined, writeAdmission);
   } finally {
     await pool.end();
   }

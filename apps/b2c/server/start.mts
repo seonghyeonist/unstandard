@@ -1,4 +1,5 @@
 import { createServer } from "node:http";
+import { json } from "./response.mts";
 import { createRuntime } from "./runtime.mts";
 import { hasSandboxAccess, polarWebhookPath, sandboxAuthChallenge } from "./sandbox-access.mts";
 
@@ -17,29 +18,41 @@ if (publicBind && (process.env.B2C_PAYMENT_MODE !== "sandbox" ||
 }
 
 const { pool, handler, sweepCardJobs } = createRuntime(process.env, undefined, wakeCardJobs);
+const activeRequests = new Set<Promise<void>>();
+let stopping = false;
 const server = createServer((req, res) => {
-  if (req.method === "GET" && req.url === "/healthz") {
-    if (revision && /^[a-f0-9]{40}$/.test(revision)) res.setHeader("X-B2C-Revision", revision);
-    res.writeHead(204, { "Cache-Control": "no-store" }).end();
+  if (stopping) {
+    res.setHeader("Connection", "close");
+    json(res, 503, {error: "service_draining"});
     return;
   }
-  if (publicBind && req.url !== polarWebhookPath && !hasSandboxAccess(accessKey, req.headers.authorization)) {
-    res.writeHead(401, {
-      "Cache-Control": "no-store",
-      "WWW-Authenticate": sandboxAuthChallenge,
-    }).end();
-    return;
-  }
-  if (req.method === "GET" && req.url === "/readyz") {
-    // Probe through the app's own role and require a table from the current schema.
-    void pool.query("select 1 from b2c.funnel_events limit 0").then(() => {
+  async function serve() {
+    if (req.method === "GET" && req.url === "/healthz") {
+      if (revision && /^[a-f0-9]{40}$/.test(revision)) res.setHeader("X-B2C-Revision", revision);
       res.writeHead(204, { "Cache-Control": "no-store" }).end();
-    }, () => {
-      res.writeHead(503, { "Cache-Control": "no-store" }).end();
-    });
-    return;
+      return;
+    }
+    if (publicBind && req.url !== polarWebhookPath && !hasSandboxAccess(accessKey, req.headers.authorization)) {
+      res.writeHead(401, {
+        "Cache-Control": "no-store",
+        "WWW-Authenticate": sandboxAuthChallenge,
+      }).end();
+      return;
+    }
+    if (req.method === "GET" && req.url === "/readyz") {
+      // Probe through the app's own role and require a table from the current schema.
+      const ready = await pool.query("select 1 from b2c.funnel_events limit 0").then(() => true, () => false);
+      res.writeHead(ready ? 204 : 503, { "Cache-Control": "no-store" }).end();
+      return;
+    }
+    await handler(req, res);
   }
-  void handler(req, res);
+  // The handler can outlive the socket, for example while binding a checkout.
+  const work = serve().catch(() => {
+    console.error("b2c_request_failed");
+    res.destroy();
+  }).finally(() => activeRequests.delete(work));
+  activeRequests.add(work);
 });
 const idleSweepMinutes = Number(process.env.B2C_IDLE_CARD_SWEEP_MINUTES ?? "6");
 if (!Number.isInteger(idleSweepMinutes) || idleSweepMinutes < 6 || idleSweepMinutes > 30) {
@@ -49,7 +62,6 @@ const idleSweepMs = idleSweepMinutes * 60_000;
 let cardWork: Promise<void> | undefined;
 let cardTimer: ReturnType<typeof setTimeout> | undefined;
 let rescanRequested = false;
-let stopping = false;
 
 function scheduleCardJobs(delay: number) {
   if (stopping) return;
@@ -81,16 +93,21 @@ server.listen(port, host, () => {
 });
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.once(signal, () => {
+    if (stopping) return;
     stopping = true;
     clearTimeout(cardTimer);
     const deadline = setTimeout(() => {
-      server.closeAllConnections();
-      process.exitCode = 1;
+      console.error("b2c_drain_timeout");
+      process.exit(1);
     }, 8_000);
-    deadline.unref();
-    server.close(() => {
+    const ingressClosed = new Promise<void>((resolve, reject) => {
+      server.close((error) => error ? reject(error) : resolve());
+    });
+    void Promise.all([ingressClosed, ...activeRequests, cardWork]).then(() => pool.end()).catch(() => {
+      console.error("b2c_drain_failed");
+      process.exit(1);
+    }).finally(() => {
       clearTimeout(deadline);
-      void Promise.resolve(cardWork).then(() => pool.end()).catch(() => { process.exitCode = 1; });
     });
   });
 }

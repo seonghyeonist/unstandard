@@ -3,11 +3,18 @@ import type { Database } from "../db/client.mts";
 import { jobs, paymentRateLimits } from "../db/schema.mts";
 import { roomLifetimeMs } from "./session.mts";
 import type { MailSink, Payments } from "./payments.mts";
+import type { WriteAdmission } from "./write-admission.mts";
 
 const minute = 60_000;
 
 // The attempt number fences late workers after re-lease. External sinks also dedupe by message ID.
-export async function runPaymentJobs(db: Database, payment: Payments, send: MailSink, maxJobs = 25) {
+export async function runPaymentJobs(db: Database, payment: Payments, send: MailSink, maxJobs = 25,
+  writeAdmission?: WriteAdmission) {
+  async function admit() {
+    const denied = await writeAdmission?.();
+    if (denied) throw new Error(denied);
+  }
+  if (writeAdmission) await admit();
   const summary = { finished: 0, retryable: 0, exhausted: 0 };
   const now = payment.clock();
   const stamp = now.toISOString();
@@ -37,6 +44,7 @@ export async function runPaymentJobs(db: Database, payment: Payments, send: Mail
       and checkout_attempt_at <= ${new Date(+now - 24 * 60 * minute).toISOString()}::timestamptz
   `);
   for (let index = 0; index < maxJobs; index++) {
+    if (writeAdmission) await admit();
     const startedAt = payment.clock();
     const leaseUntil = new Date(+startedAt + 2 * minute);
     const [job] = await db.transaction(async (tx) => {
