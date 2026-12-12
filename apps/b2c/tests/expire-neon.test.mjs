@@ -1,0 +1,75 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {expireNeon, neonAuthority} from "../ops/recovery/expire-neon.mjs";
+
+const start = Date.UTC(2026, 11, 12);
+const run = "a".repeat(32);
+const org = "org-synthetic";
+const lease = {start, run, org, createBy: start + 60000, due: start + 72000000};
+const clock = {now: () => lease.due, sleep: async () => {}};
+const p = {org_id: org, id: "example-1", pg_version: 17,
+  name: "unstandard-rehearsal-" + run, created_at: new Date(start + 1000).toISOString()};
+const list = (active = [], recoverable = []) => ({active, recoverable, complete: true});
+function setup(inventory) {
+  const calls = [];
+  return {org, run, calls, inventory, bindOnce: async (_, id) => id,
+    removeBound: async (...args) => calls.push(args)};
+}
+test("lost create and delete responses require two recoverable reads", async () => {
+  const reads = [list(), list([p]), list(), list([], [p]), list([], [p])];
+  const a = setup(() => reads.shift());
+  a.removeBound = async (...args) => {
+    a.calls.push(args);
+    throw Object.assign(Error(), {code: "outcome_unknown"});
+  };
+  assert.deepEqual(await expireNeon(lease, a, clock), {state: "recoverable", id: p.id, attempts: 1});
+  assert.deepEqual(a.calls, [[run, p.id]]);
+  assert.equal(reads.length, 0);
+});
+test("early trigger, incomplete, ambiguous or out-of-scope records never delete", async () => {
+  const a = setup(() => assert.fail());
+  assert.equal((await expireNeon(lease, a, {...clock, now: () => start})).state, "not_due");
+  await assert.rejects(expireNeon({...lease, due: lease.due + 1}, a, clock), /invalid_neon_lease/);
+  for (const snapshot of [list([p,p]), {...list([p]), complete: false}, list([p], [p]),
+    ...[{org_id:"org-other"}, {name:"other"}, {created_at:"2020-01-01"}, {pg_version:16}]
+      .map(change => list([{...p, ...change}]))]) {
+    a.inventory = () => snapshot;
+    await assert.rejects(expireNeon(lease, a, clock), /unsafe_neon/);
+  }
+  assert.deepEqual(a.calls, []);
+});
+test("durable binding mismatch and permission errors stop the runner", async () => {
+  const a = setup(() => list([p]));
+  await assert.rejects(expireNeon(lease, {...a, bindOnce: () => "other"}, clock), /binding_conflict/);
+  assert.equal(a.calls.length, 0);
+  a.removeBound = () => { throw Error("denied"); };
+  await assert.rejects(expireNeon(lease, a, clock), /denied/);
+});
+test("accepted deletion without retirement is bounded and fails closed", async () => {
+  for (const active of [[], [p]]) {
+    const a = setup(() => list(active));
+    await assert.rejects(expireNeon(lease, a, clock), /unverified/);
+    assert.equal(a.calls.length, active.length * 3);
+  }
+});
+test("HTTP adapter rechecks the binding and reconciles a lost response", async () => {
+  let stored;
+  const bindings = {bindOnce: (_, __, project) => stored ??= project, lookup: () => stored};
+  let deleted = false;
+  const requests = [];
+  const authority = neonAuthority({org, run, bindings, organizationKey: "fixture"}, async (url, options) => {
+    const u = new URL(url);
+    requests.push([options.method, u.pathname]);
+    if (options.method === "DELETE") {
+      deleted = true;
+      throw Error("lost");
+    }
+    assert.equal(options.redirect, "error");
+    assert.equal(u.searchParams.get("org_id"), org);
+    return Response.json({projects: u.searchParams.get("recoverable") === String(deleted) ? [p] : []});
+  });
+  await assert.rejects(authority.removeBound(run, p.id), /binding_conflict/);
+  assert.equal((await expireNeon(lease, authority, clock)).state, "recoverable");
+  assert.deepEqual(requests.filter(([method]) => method === "DELETE"), [["DELETE", "/api/v2/projects/example-1"]]);
+  assert.equal(requests.length, 7);
+});
