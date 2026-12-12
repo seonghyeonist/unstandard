@@ -66,14 +66,21 @@ export async function attestNeonRecoveryTarget(target: NeonRecoveryTarget, apiKe
   if (requireBranchExpiry) {
     const point = utcInstant(target.rehearsal?.restorePointUtc);
     const deletion = utcInstant(target.rehearsal?.firstDeletionUtc);
+    const now = utcInstant(new Date().toISOString())!;
     if (!point || !deletion || point >= deletion || point !== utcInstant(branch.parent_timestamp) ||
-        deletion > utcInstant(new Date().toISOString())!) {
+        deletion > now) {
       throw new Error("recovery_neon_restore_point_mismatch");
     }
-    const created = typeof branch.created_at === "string" ? Date.parse(branch.created_at) : NaN;
-    const expires = typeof branch.expires_at === "string" ? Date.parse(branch.expires_at) : NaN;
-    if (!(created <= Date.now() && expires > Date.now() && expires - created <= 86_400_000)) {
+    const created = utcInstant(branch.created_at);
+    const expires = utcInstant(branch.expires_at);
+    if (!created || !expires || created > now || expires <= now) {
       throw new Error("recovery_neon_branch_expiry_invalid");
     }
+    if (created <= deletion) throw new Error("recovery_neon_restore_point_mismatch");
+
+    // Date.parse truncates sub-millisecond precision. Keep the full UTC time of day.
+    const nextDay = new Date(Date.parse(created.slice(0, 10)) + 86_400_000);
+    const deadline = nextDay.toISOString().slice(0, 10) + created.slice(10);
+    if (expires > deadline) throw new Error("recovery_neon_branch_expiry_invalid");
   }
 }

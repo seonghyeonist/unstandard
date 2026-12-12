@@ -155,7 +155,7 @@ test("restore preflight obtains one trusted grant before probing the pinned data
   const api = (provider = pinned as typeof metadata) => metadataFetch(() => Response.json({generation: 1, checkpoint: envelope}), provider);
   await assert.rejects(prepareRecovery(input, {inspectRecoveryTarget, fetch: api()}, true),
     /recovery_neon_branch_expiry_invalid/);
-  const expiry = {created_at, expires_at: new Date(now + 60_000).toISOString()};
+  const expiry = {created_at, expires_at: new Date(now - 60_000 + 86_400_000).toISOString()};
   const expires = {...pinned, branch: {...pinned.branch, ...expiry}};
   for (const parent_timestamp of [undefined, "2026-01-01T00:00:00.000009Z"]) {
     await assert.rejects(prepareRecovery(input, {inspectRecoveryTarget,
@@ -167,6 +167,16 @@ test("restore preflight obtains one trusted grant before probing the pinned data
   /recovery_neon_restore_point_mismatch/);
   assert.equal(probes, 2);
   await prepareRecovery(input, {inspectRecoveryTarget, fetch: api(expires)}, true);
+  const recentPoint = new Date(now - 120_000).toISOString();
+  const recent = {...target, rehearsal: {...target.rehearsal, restorePointUtc: recentPoint,
+    firstDeletionUtc: new Date(now - 30_000).toISOString()}};
+  const early = {...expires, branch: {...expires.branch, parent_timestamp: recentPoint}};
+  await assert.rejects(prepareRecovery({...input, target: recent}, {inspectRecoveryTarget, fetch: api(early)}, true),
+    /recovery_neon_restore_point_mismatch/);
+  const overDay = {...expires, branch: {...expires.branch,
+    expires_at: expiry.expires_at.replace("Z", "001Z")}};
+  await assert.rejects(prepareRecovery(input, {inspectRecoveryTarget, fetch: api(overDay)}, true),
+    /recovery_neon_branch_expiry_invalid/);
   const extended = {...expires, branch: {...expires.branch, expires_at: new Date(now + 86_400_000).toISOString()}};
   await assert.rejects(prepareRecovery(input, {inspectRecoveryTarget,
     fetch: async (url, options) => api(probes > 3 ? extended : expires)(url, options)}, true),
