@@ -119,3 +119,30 @@ test("Workers fetch never follows a provider redirect", async () => {
   });
   await assert.rejects(expireNeon(lease, a, clock), /neon_http_307/);
 });
+test("private finish preserves the emergency deadline across early failures", async t => {
+  const state = new Map([["lease", lease], ["alarm", lease.due]]);
+  const storage = {
+    get: k => state.get(k), put: (k,v) => state.set(k,v),
+    setAlarm: v => state.set("alarm", v), transaction: fn => fn(storage),
+  };
+  const env = {SYNTHETIC_ORG: org, REHEARSAL_ID: run, SYNTHETIC_ORG_KEY: "fixture"};
+  const job = new NeonRetirement({storage}, env);
+  let current = start;
+  t.mock.method(Date, "now", () => current);
+  t.mock.method(globalThis, "fetch", async () => new Response("", {status:503}));
+  await assert.rejects(job.finish("other"), /invalid_neon_lease/);
+  assert.equal(state.get("alarm"), lease.due);
+  assert.deepEqual(await job.finish(run), {state:"scheduled", due:lease.createBy+1});
+  for (let round = 1; round <= 4; round++) {
+    current = state.get("alarm");
+    assert.ok(current < lease.due);
+    await job.alarm();
+    assert.equal(state.get("lastFailure").round, round);
+  }
+  assert.equal(state.get("alarm"), lease.due);
+  assert.deepEqual(await job.finish(run), {state:"due"});
+  assert.equal(state.get("alarm"), lease.due);
+  const result = {state:"recoverable", id:p.id};
+  state.set("result", result);
+  assert.deepEqual(await job.finish(run), result);
+});

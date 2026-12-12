@@ -10,6 +10,10 @@ export class Retirement extends DurableObject {
     return new NeonRetirement(this.ctx, this.env).arm();
   }
 
+  finish(run) {
+    return new NeonRetirement(this.ctx, this.env).finish(run);
+  }
+
   alarm() {
     return new NeonRetirement(this.ctx, this.env).alarm();
   }

@@ -28,6 +28,27 @@ export class NeonRetirement {
     return {...lease, name: "unstandard-rehearsal-" + run};
   }
 
+  // The private creator closes the run. Never accept a target ID or URL.
+  async finish(run) {
+    return this.storage.transaction(async tx => {
+      const lease = await tx.get("lease");
+      if (!lease || lease.run !== run || run !== this.env.REHEARSAL_ID ||
+          lease.org !== this.env.SYNTHETIC_ORG) throw Error("invalid_neon_lease");
+      const result = await tx.get("result");
+      if (result) return result;
+      const now = Date.now();
+      if (lease.due <= now || await tx.get("round")) return {state: "due"};
+      // Close only after the original create window. Keep the 20h deadline
+      // separately so early failures cannot consume all emergency retries.
+      const due = Math.min(lease.due, Math.max(now, lease.createBy + 1));
+      if (due < lease.due) {
+        await tx.put("lease", {...lease, due, fallback: lease.fallback ?? lease.due});
+        await tx.setAlarm(due);
+      }
+      return {state: "scheduled", due};
+    });
+  }
+
   async alarm() {
     const lease = await this.storage.get("lease");
     if (!lease || await this.storage.get("result")) return;
@@ -37,7 +58,11 @@ export class NeonRetirement {
     // Schedule the fallback before network I/O. No other worker is required.
     await this.storage.transaction(async tx => {
       await tx.put("round", round);
-      if (round < 8) await tx.setAlarm(Date.now() + 15 * 60000);
+      if (round < 8) {
+        const retry = Date.now() + 15 * 60000;
+        const reserve = lease.fallback > Date.now();
+        await tx.setAlarm(reserve ? (round >= 4 ? lease.fallback : Math.min(retry, lease.fallback)) : retry);
+      }
     });
     const bindings = {
       bindOnce: (org, run, id) => this.storage.transaction(async tx => {
