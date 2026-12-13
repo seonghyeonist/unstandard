@@ -306,6 +306,7 @@ test("recovery is generic, digest-only, expiring, revocable and consumed once un
     await f.payment.sendRecovery(order.orderId, queued.id, sink);
     const url = outbox.get(queued.id);
     assert.ok(url);
+    assert.equal(new URL(url).searchParams.get("lang"), "ko");
     const token = new URLSearchParams(new URL(url).hash.slice(1)).get("token");
     assert.ok(token);
     assert.notEqual(queued.digest, token);

@@ -18,6 +18,7 @@ async function post(path, value, idempotencyKey) {
   return [response.status, await response.json()];
 }
 if (button) {
+  document.querySelector("a[href='/recover']").href = "/recover?lang=" + document.documentElement.lang;
   const attempt = JSON.parse(sessionStorage.getItem("b2c-checkout") || "null") ||
     {key: crypto.randomUUID(), locale: korean ? "ko" : "en"};
   button.textContent = words("Open Sandbox checkout", "샌드박스 결제창 열기");
@@ -69,17 +70,36 @@ if (button) {
   };
 } else {
   const form = document.querySelector("form");
-  const token = new URLSearchParams(location.hash.slice(1)).get("token");
-  history.replaceState(null, "", location.pathname + location.search);
+  let token;
   document.querySelector("h1").textContent = words("Recover access", "구매 접근 복구");
-  form.querySelector("label").hidden = Boolean(token);
-  form.querySelector("input").required = !token;
-  form.querySelector("button").textContent = token ? words("Recover", "복구하기") : words("Send recovery link", "복구 링크 받기");
+  function showForm(value) {
+    token = value;
+    form.querySelector("label").hidden = Boolean(token);
+    form.querySelector("input").required = !token;
+    form.querySelector("button").textContent = token ? words("Recover", "복구하기") : words("Send recovery link", "복구 링크 받기");
+  }
+  function readLink() {
+    const value = new URLSearchParams(location.hash.slice(1)).get("token");
+    history.replaceState(null, "", location.pathname + location.search);
+    status.textContent = "";
+    form.reset();
+    showForm(value);
+  }
+  readLink();
+  window.addEventListener("hashchange", readLink);
   form.onsubmit = async (event) => {
     event.preventDefault();
     try {
       if (token) {
+        const submitted = token;
         const [code] = await post("recovery/claim", {token});
+        if (submitted !== token) return;
+        if (code === 404 || code === 422) {
+          showForm(null);
+          say("This link is unavailable. Enter your email for a new link.", "사용할 수 없는 링크예요. 이메일을 입력해 새 링크를 요청해 주세요.");
+          form.querySelector("input").focus();
+          return;
+        }
         if (code !== 200) throw new Error();
         location.assign("/card?lang=" + (korean ? "ko" : "en"));
       } else {

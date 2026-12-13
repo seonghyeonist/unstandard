@@ -315,7 +315,7 @@ export function createPayments(db: Database, provider: PaymentProvider, key: str
           gt(recoveryTokens.expiresAt, clock()), isNull(recoveryTokens.usedAt), isNull(recoveryTokens.revokedAt)));
       return !!token;
     });
-    if (allowed) await send({ id, to: email, url: `${origin}/recover#token=${recoveryValue(id)}` });
+    if (allowed) await send({ id, to: email, url: `${origin}/recover?lang=${order.checkoutLocale === "ko" ? "ko" : "en"}#token=${recoveryValue(id)}` });
   }
 
   return { provider, consumeRate, createOrder, ingest, rotateProof, claim, requestRecovery, recover,
