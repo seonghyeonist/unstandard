@@ -9,6 +9,11 @@ export class Retirement extends Base {
     super(ctx, {...env, SYNTHETIC_ORG_KEY: "mock"});
     this.provider = async (url, options) => {
       const path = new URL(url).pathname;
+      // A lost DELETE response is reconciled inside one invocation. Force
+      // the first alarm to use its persisted retry before simulating deletion.
+      if (path === "/api/v2/auth" && await ctx.storage.get("round") === 1) {
+        return new Response(null, {status: 503});
+      }
       if (path === "/api/v2/auth") return Response.json({auth_method: "api_key_org"});
       if (path === "/api/v2/users/me/organizations") return Response.json({organizations: [{
         id: "org-mock", plan: "free", name: "unstandard-synthetic-20261212-" + env.REHEARSAL_ID,
