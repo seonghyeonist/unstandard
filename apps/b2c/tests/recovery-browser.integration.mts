@@ -57,3 +57,33 @@ test("360px purchase recovery keeps the language and replaces a rejected link wi
       assert.deepEqual(writes.splice(0), ["claim", "claim"]);
     }
   });
+
+test("paused purchases preserve status and bilingual support at phone and desktop widths",
+  {skip: !process.env.B2C_BROWSER}, async t => {
+    const {renderHelp} = await import("../server/support.mts");
+    const server = createServer((req, res) => {
+      const url = new URL(req.url!, "http://localhost");
+      if (url.pathname === "/help") {
+        res.writeHead(200, {"Content-Type":"text/html; charset=utf-8"});
+        res.end(renderHelp(url.searchParams.get("lang") === "ko", "test@example.test"));
+      } else if (!serveCheckout(req, res, url.pathname, true, true)) res.writeHead(404).end();
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    t.after(() => server.close());
+    const addr = server.address();
+    assert.ok(addr && typeof addr === "object");
+    const browser = await chromium.launch({executablePath: process.env.B2C_BROWSER});
+    t.after(() => browser.close());
+    for (const width of [360, 1366]) for (const lang of ["en", "ko"]) {
+      const page = await browser.newPage({viewport:{width,height:800}});
+      await page.goto("http://127.0.0.1:" + addr.port + "/checkout?lang=" + lang);
+      await expect(page.locator("#buy")).toBeDisabled();
+      await expect(page.locator("#buy")).toContainText(lang === "en" ? "paused" : "중단");
+      await page.locator("#support").click();
+      await expect(page.locator("html")).toHaveAttribute("lang",lang);
+      await expect(page.locator('a[href^="mailto:"]')).toHaveCount(3);
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      await page.close();
+    }
+  });

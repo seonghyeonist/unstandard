@@ -139,7 +139,7 @@ async function check() {
   assert.deepEqual(observations, [...inventory, ...inventory]);
   assert.equal(final.round, 2);
   assert.equal(final.alarm, null);
-  assert.deepEqual(final.result, {state: "recoverable", id: "mock-" + run, attempts: 1, verifiedAt: now});
+  assert.deepEqual(final.result, {state: "recoverable", id: "mock-" + run, attempts: 1, verifiedAt: now, within24h: true});
   assert.equal(deletes, 1);
   assert.equal(data.get("mockDeleted"), true);
   assert.equal(alarm, null);
