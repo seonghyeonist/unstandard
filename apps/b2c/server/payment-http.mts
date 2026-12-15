@@ -100,6 +100,7 @@ export function createPaymentHandler(payment: Payments, origin: string, platform
       if (path === "/api/b2c/orders" || path === "/api/b2c/orders/claim") {
         if (!owner) throw new PaymentError(401, "purchase_proof_required");
         const isOrder = path === "/api/b2c/orders";
+        if (isOrder && payment.provider.checkoutEnabled === false) throw new PaymentError(503, "checkout_paused");
         await payment.consumeRate(isOrder ? "order-create" : "order-claim", ip, isOrder ? 10 : 90,
           isOrder ? 60 * minute : 10 * minute);
         const input = await readObject(req);
@@ -129,6 +130,7 @@ export function createPaymentHandler(payment: Payments, origin: string, platform
       if (isRequest) {
         const email = typeof input.email === "string" ? normalizeEmail(input.email) : null;
         if (!email || Object.keys(input).length !== 1) throw new PaymentError(422, "invalid_input");
+        if (payment.provider.mode === "live") throw new PaymentError(503, "delivery_unavailable");
         await payment.requestRecovery(email);
         json(res, 202, { received: true });
       } else {

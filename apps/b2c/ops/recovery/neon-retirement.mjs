@@ -51,20 +51,37 @@ export class NeonRetirement {
   }
 
   async alarm() {
-    const lease = await this.storage.get("lease");
-    if (!lease || await this.storage.get("result")) return;
-    if (Date.now() < lease.due) return this.storage.setAlarm(lease.due);
-    const round = (await this.storage.get("round") ?? 0) + 1;
-    if (round > 8) throw Error("neon_retirement_exhausted");
-    // Schedule the fallback before network I/O. No other worker is required.
-    await this.storage.transaction(async tx => {
-      await tx.put("round", round);
-      if (round < 8) {
-        const retry = Date.now() + 15 * 60000;
-        const reserve = lease.fallback > Date.now();
-        await tx.setAlarm(reserve ? (round >= 4 ? lease.fallback : Math.min(retry, lease.fallback)) : retry);
+    // Alarm delivery is at least once. Claim a round and persist its next
+    // eligible time atomically, before any provider call. A duplicate must
+    // not consume the retries reserved for an outage or move them earlier.
+    const maxRounds = 9;
+    const claim = await this.storage.transaction(async tx => {
+      const lease = await tx.get("lease");
+      if (!lease || await tx.get("result")) return;
+      const now = Date.now();
+      const eligible = Math.max(lease.due, await tx.get("retryAt") ?? 0);
+      if (now < eligible) {
+        await tx.setAlarm(eligible);
+        return;
       }
+      const round = (await tx.get("round") ?? 0) + 1;
+      if (round > maxRounds) throw Error("neon_retirement_exhausted");
+      await tx.put("round", round);
+      if (round < maxRounds) {
+        const retry = now + 15 * 60000;
+        // Retain a final recovery attempt after a prolonged provider outage.
+        // Never abandon cleanup just because delivery missed the 24h target.
+        const lastChance = lease.start + 1410 * 60000;
+        const next = round === maxRounds - 1 ? Math.max(now + 60000, lastChance)
+          : lease.fallback > now ? (round >= 4 ? lease.fallback : Math.min(retry, lease.fallback))
+          : retry;
+        await tx.put("retryAt", next);
+        await tx.setAlarm(next);
+      }
+      return {lease, round};
     });
+    if (!claim) return;
+    const {lease, round} = claim;
     const bindings = {
       bindOnce: (org, run, id) => this.storage.transaction(async tx => {
         const existing = await tx.get("project");
@@ -80,12 +97,15 @@ export class NeonRetirement {
       const result = await expireNeon(lease, authority);
       if (result.state !== "recoverable") throw Error("neon_retirement_unverified");
       await this.storage.transaction(async tx => {
-        await tx.put("result", {...result, verifiedAt: Date.now()});
+        const verifiedAt = Date.now();
+        await tx.put("result", {...result, verifiedAt,
+          within24h: verifiedAt <= lease.start + 24 * 3600000});
         await tx.deleteAlarm();
       });
     } catch {
       await this.storage.put("lastFailure", {round, at: Date.now()});
-      if (round === 8) throw Error("neon_retirement_unverified");
+      if (round === maxRounds) throw Error("neon_retirement_unverified");
     }
   }
 }
+

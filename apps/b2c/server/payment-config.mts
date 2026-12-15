@@ -1,4 +1,4 @@
-import { PolarSandboxProvider } from "./polar-provider.mts";
+import { PolarLiveProvider, PolarSandboxProvider } from "./polar-provider.mts";
 
 export function sandboxOrigin(origin: string, local = false) {
   const url = new URL(origin);
@@ -12,6 +12,7 @@ export function sandboxOrigin(origin: string, local = false) {
 
 export function loadPaymentConfig(env: NodeJS.ProcessEnv = process.env, local = false) {
   if (env.B2C_PAYMENT_MODE !== "sandbox") throw new Error("sandbox_payment_mode_required");
+  if (Object.keys(env).some(k => k.startsWith("B2C_LIVE_"))) throw new Error("mixed_payment_credentials");
   const origin = sandboxOrigin(env.B2C_ORIGIN ?? "", local);
   const tokenKey = env.B2C_PAYMENT_TOKEN_KEY ?? "";
   if (!/^[a-f0-9]{64}$/i.test(tokenKey)) throw new Error("sandbox_payment_token_key_required");
@@ -22,5 +23,37 @@ export function loadPaymentConfig(env: NodeJS.ProcessEnv = process.env, local = 
     webhookSecret: env.B2C_POLAR_WEBHOOK_SECRET ?? "",
     origin,
   });
+  return { origin, provider, tokenKey };
+}
+
+// Sandbox utilities intentionally retain the narrower loader above.
+export function loadRuntimePaymentConfig(env: NodeJS.ProcessEnv = process.env, local = false) {
+  if (env.B2C_PAYMENT_MODE !== "live") return loadPaymentConfig(env, local);
+  if (Object.keys(env).some(k => k.startsWith("B2C_POLAR_") || k.startsWith("B2C_SANDBOX_") ||
+      k === "B2C_PAYMENT_TOKEN_KEY" || k === "B2C_LOCAL_MAIL_SINK" || k === "B2C_DB_FIXTURES")) {
+    throw new Error("mixed_payment_credentials");
+  }
+  const origin = env.B2C_ORIGIN ?? "";
+  if (origin !== "https://unstandard.app" || env.NODE_ENV !== "production" ||
+      env.B2C_RECOVERY_ADMISSION_REQUIRED !== "true" || !env.B2C_LIVE_DB_HOST ||
+      env.B2C_LIVE_DB_HOST !== env.B2C_EXPECT_DB_HOST ||
+      new URL(env.B2C_DATABASE_URL ?? "").hostname !== env.B2C_LIVE_DB_HOST ||
+      ["localhost", "127.0.0.1", "[::1]"].includes(env.B2C_LIVE_DB_HOST)) {
+    throw new Error("live_runtime_isolation_required");
+  }
+  const tokenKey = env.B2C_LIVE_PAYMENT_TOKEN_KEY ?? "";
+  if (!/^[a-f0-9]{64}$/i.test(tokenKey) || tokenKey === env.B2C_LIVE_ACCESS_KEY) {
+    throw new Error("live_payment_key_required");
+  }
+  const organizationId = env.B2C_LIVE_POLAR_ORGANIZATION_ID ?? "";
+  const productId = env.B2C_LIVE_POLAR_PRODUCT_ID ?? "";
+  const enabled = env.B2C_LIVE_CHECKOUT === "enabled" &&
+    env.B2C_LIVE_CHECKOUT_CONFIRM === organizationId + ":" + productId;
+  const provider = new PolarLiveProvider({
+    accessToken: env.B2C_LIVE_POLAR_ACCESS_TOKEN ?? "",
+    organizationId, productId,
+    webhookSecret: env.B2C_LIVE_POLAR_WEBHOOK_SECRET ?? "",
+    origin,
+  }, enabled);
   return { origin, provider, tokenKey };
 }

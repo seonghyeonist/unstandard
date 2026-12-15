@@ -7,6 +7,9 @@ const button = document.querySelector("#buy");
 const korean = new URLSearchParams(location.search).get("lang") === "ko";
 document.documentElement.lang = korean ? "ko" : "en";
 const words = (en, ko) => korean ? ko : en;
+const support = document.querySelector("#support");
+support.href = "/help?lang=" + document.documentElement.lang;
+support.textContent = words("Missing email, refund or deletion help", "이메일 미수신 · 환불 · 삭제 문의");
 const say = (en, ko) => { status.textContent = words(en, ko); };
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function post(path, value, idempotencyKey) {
@@ -21,7 +24,8 @@ if (button) {
   document.querySelector("a[href='/recover']").href = "/recover?lang=" + document.documentElement.lang;
   const attempt = JSON.parse(sessionStorage.getItem("b2c-checkout") || "null") ||
     {key: crypto.randomUUID(), locale: korean ? "ko" : "en"};
-  button.textContent = words("Open Sandbox checkout", "샌드박스 결제창 열기");
+  button.textContent = button.disabled ? words("New purchases paused", "신규 구매 일시 중단") : button.dataset.live === "true" ? words("Open checkout", "결제창 열기")
+    : words("Open Sandbox checkout", "샌드박스 결제창 열기");
   let checking = false;
   async function claim() {
     if (checking || !attempt.orderId) return;
@@ -105,19 +109,19 @@ if (button) {
       } else {
         const [code] = await post("recovery/request", {email: form.email.value});
         if (code !== 202) throw new Error();
-        say("If the purchase is eligible, a recovery link will be sent to that email.", "복구 가능한 주문이라면 해당 이메일로 링크를 보내요.");
+        say("If the purchase is eligible, your request will be processed. Test notifications cannot restore access.", "복구 가능한 주문이라면 요청을 처리해요. 시험 알림만으로는 접근을 복구할 수 없어요.");
       }
-    } catch { say("Recovery unavailable. Request a new link if needed.", "복구할 수 없어요. 필요하면 새 링크를 요청해 주세요."); }
+    } catch { say("Recovery unavailable. Contact support.", "복구할 수 없어요. 지원 창구로 문의해 주세요."); }
   };
 }
 `;
 
-export function serveCheckout(req: HttpRequest, res: HttpResponse, path: string) {
+export function serveCheckout(req: HttpRequest, res: HttpResponse, path: string, live = false, paused = live) {
   const script = path === scriptPath;
   const checkout = path === "/checkout";
   if ((!script && !checkout && path !== "/recover") || !["GET", "HEAD"].includes(req.method ?? "")) return false;
   const html = checkout
-    ? `<main><h1>UNSTANDARD Sandbox · USD $8.99</h1><button id="buy">Open Sandbox checkout</button> <button id="check" hidden>Check payment</button><p role="status"></p><a href="/recover">Recover access / 구매 복구</a></main>`
+    ? `<main><h1>UNSTANDARD${live ? "" : " Sandbox"} · USD $8.99</h1><p>One payment before tax · 14 days · Personal card even without a reply · Invite one person free<br>세전 단건 결제 · 14일 · 상대가 응답하지 않아도 개인 카드 제공 · 1명 무료 초대</p><button id="buy" data-live="${live}" ${paused ? "disabled" : ""}>${live ? "Open checkout" : "Open Sandbox checkout"}</button> <button id="check" hidden>Check payment</button><p role="status"></p><a href="/recover">Recover access / 구매 복구</a></main>`
     : '<main><h1>Recover access</h1><form><label>Email <input name="email" type="email" maxlength="254"></label><button>Continue</button></form><p role="status"></p></main>';
   const csp = "default-src 'none'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
   res.writeHead(200, {
@@ -126,6 +130,6 @@ export function serveCheckout(req: HttpRequest, res: HttpResponse, path: string)
     "X-Content-Type-Options": "nosniff", "X-Robots-Tag": "noindex",
   });
   res.end(req.method === "HEAD" ? undefined : script ? checkoutScript :
-    `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>UNSTANDARD</title><script defer src="${scriptPath}"></script>${html}</html>`);
+    `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>UNSTANDARD</title><script defer src="${scriptPath}"></script>${html}<p><a id="support" href="/help">Help / 문의</a></p></html>`);
   return true;
 }

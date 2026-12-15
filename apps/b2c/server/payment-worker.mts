@@ -52,6 +52,7 @@ export async function runPaymentJobs(db: Database, payment: Payments, send: Mail
         select j.id from b2c.jobs j join b2c.orders o on o.id = j.order_id
         where o.payment_mode = ${payment.provider.mode}
           and j.kind in ('reconcile_payment', 'index_payment_email', 'recovery_mail')
+          and (o.payment_mode <> 'live' or j.kind <> 'recovery_mail')
           and j.finished_at is null and j.attempts < 3
           and (j.lease_until is null or j.lease_until <= ${startedAt.toISOString()}::timestamptz)
         order by j.id limit 1 for update of j skip locked
@@ -64,7 +65,7 @@ export async function runPaymentJobs(db: Database, payment: Payments, send: Mail
     const fence = and(eq(jobs.id, job.id), eq(jobs.attempts, job.attempts), isNull(jobs.finishedAt));
     try {
       if (job.kind === "reconcile_payment") await payment.reconcile(job.orderId);
-      else if (job.kind === "index_payment_email") await payment.indexEmail(job.orderId);
+      else if (job.kind === "index_payment_email") await payment.indexEmail(job.orderId, payment.provider.mode === 'live' ? undefined : send);
       else if (typeof job.payload?.id === "string") await payment.sendRecovery(job.orderId, job.payload.id, send);
       await db.update(jobs).set({ finishedAt: payment.clock(), leaseUntil: null, payload: null }).where(fence);
       summary.finished++;

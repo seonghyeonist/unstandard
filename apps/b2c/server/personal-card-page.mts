@@ -17,6 +17,7 @@ let writing = false;
 
 function translate() {
   document.documentElement.lang = lang.value;
+  get("help-link").href = "/help?lang=" + lang.value;
   get("recover-link").href = "/recover?lang=" + lang.value;
   document.querySelectorAll("[data-en]").forEach((node) => {
     node.textContent = lang.value === "ko" ? node.dataset.ko : node.dataset.en;
@@ -195,7 +196,8 @@ const html = `<!doctype html><html lang="en"><meta charset="utf-8">
     <input id="invite-link" readonly hidden aria-label="Invite link / 초대 링크">
   </article>
   <footer class="card-actions"><button id="card-refresh">${label("Check status", "상태 확인")}</button>
-    <a id="recover-link" href="/recover">${label("Recover purchase", "구매 접근 복구")}</a></footer>
+    <a id="recover-link" href="/recover">${label("Recover purchase", "구매 접근 복구")}</a>
+    <a id="help-link" href="/help">${label("Refunds and privacy", "환불 및 개인정보")}</a></footer>
 </main></html>`;
 
 function tones() {

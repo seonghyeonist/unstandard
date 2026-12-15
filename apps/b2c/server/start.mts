@@ -9,12 +9,13 @@ if (!Number.isSafeInteger(port) || port < 1 || port > 65535) throw new Error("In
 const host = process.env.B2C_BIND_HOST ?? "127.0.0.1";
 if (host !== "127.0.0.1" && host !== "0.0.0.0") throw new Error("Invalid B2C_BIND_HOST");
 const publicBind = host === "0.0.0.0";
-const accessKey = process.env.B2C_SANDBOX_ACCESS_KEY;
+const live = process.env.B2C_PAYMENT_MODE === "live";
+const accessKey = live ? process.env.B2C_LIVE_ACCESS_KEY : process.env.B2C_SANDBOX_ACCESS_KEY;
 const revision = process.env.RENDER_GIT_COMMIT ?? process.env.B2C_REVISION;
-if (publicBind && (process.env.B2C_PAYMENT_MODE !== "sandbox" ||
+if (publicBind && ((!live && process.env.B2C_PAYMENT_MODE !== "sandbox") ||
     !accessKey || !/^[a-f0-9]{64}$/i.test(accessKey) ||
     !process.env.B2C_ORIGIN?.startsWith("https://"))) {
-  throw new Error("Sandbox HTTPS origin and access key are required for a public bind");
+  throw new Error("Protected HTTPS origin and access key are required for a public bind");
 }
 
 const { pool, handler, sweepCardJobs } = createRuntime(process.env, undefined, wakeCardJobs);
@@ -35,7 +36,7 @@ const server = createServer((req, res) => {
     if (publicBind && req.url !== polarWebhookPath && !hasSandboxAccess(accessKey, req.headers.authorization)) {
       res.writeHead(401, {
         "Cache-Control": "no-store",
-        "WWW-Authenticate": sandboxAuthChallenge,
+        "WWW-Authenticate": live ? 'Basic realm="UNSTANDARD"' : sandboxAuthChallenge,
       }).end();
       return;
     }

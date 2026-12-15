@@ -124,6 +124,7 @@ test("alarm and pinned identity survive loss of the creating process", async t =
   current = armed.due;
   await new NeonRetirement({storage}, env).alarm();
   assert.equal(state.get("result").state, "recoverable");
+  assert.equal(state.get("result").within24h, true);
   assert.equal(storage.getAlarm(), undefined);
 });
 test("Workers fetch never follows a provider redirect", async () => {
@@ -222,4 +223,59 @@ test("a replacement key from a different organization cannot read or delete on a
   assert.equal(state.get("lastFailure").round, 1);
   assert.ok(state.get("alarm") > now);
   assert.equal(state.has("result"), false);
+});
+
+
+test("duplicate alarms cannot consume the early finish fallback or final retry", async t => {
+  const state = new Map([["lease", lease]]);
+  const storage = {
+    get: k => state.get(k), put: (k, v) => state.set(k, v),
+    setAlarm: v => state.set("alarm", v), transaction: fn => fn(storage),
+  };
+  let now = start, calls = 0;
+  t.mock.method(Date, "now", () => now);
+  const env = {SYNTHETIC_ORG: org, REHEARSAL_ID: run, SYNTHETIC_ORG_KEY: "fixture"};
+  const job = () => new NeonRetirement({storage}, env, async () => {
+    calls++;
+    return new Response(null, {status: 503});
+  });
+  await job().finish(run);
+  for (let i = 1; i <= 8; i++) {
+    now = state.get("alarm");
+    await job().alarm();
+    const next = state.get("alarm");
+    assert.ok(next > now);
+    if (i === 4) assert.equal(next, lease.due);
+    if (i === 8) assert.equal(next, start + 1410 * 60000);
+    state.delete("alarm");
+    await job().alarm();
+    assert.equal(state.get("alarm"), next);
+    assert.equal(state.get("round"), i);
+    assert.equal(calls, i);
+  }
+  now = state.get("alarm");
+  await assert.rejects(job().alarm(), /unverified/);
+  assert.equal(calls, 9);
+  assert.equal(state.has("result"), false);
+});
+
+test("late recovery remains possible but never counts as on time", async t => {
+  const state = new Map([["lease", lease]]);
+  const storage = {
+    get: k => state.get(k), put: (k, v) => state.set(k, v),
+    setAlarm: v => state.set("alarm", v), transaction: fn => fn(storage),
+    deleteAlarm: () => state.delete("alarm"),
+  };
+  t.mock.method(Date, "now", () => start + 24 * 3600000 + 1);
+  t.mock.method(globalThis, "setTimeout", fn => fn());
+  const env = {SYNTHETIC_ORG: org, REHEARSAL_ID: run, SYNTHETIC_ORG_KEY: "fixture"};
+  await new NeonRetirement({storage}, env, async (url, opts) => {
+    assert.equal(opts.method, "GET");
+    return identity(url) ?? Response.json({
+      projects: new URL(url).searchParams.get("recoverable") === "true" ? [p] : [],
+    });
+  }).alarm();
+  assert.equal(state.get("result").state, "recoverable");
+  assert.equal(state.get("result").within24h, false);
+  assert.equal(state.has("alarm"), false);
 });

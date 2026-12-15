@@ -4,7 +4,7 @@ import { productRate } from "./product-rate.mts";
 import type { HttpRequest } from "./request.mts";
 import { connectDatabase, databaseTarget } from "../db/client.mts";
 import { createAppHandler } from "./http.mts";
-import { loadPaymentConfig } from "./payment-config.mts";
+import { loadRuntimePaymentConfig } from "./payment-config.mts";
 import { createPaymentHandler } from "./payment-http.mts";
 import { createPayments } from "./payments.mts";
 import { nextPersonalCardAttempt, runPersonalCardJobs } from "./personal-card-worker.mts";
@@ -16,7 +16,7 @@ import { createWriteAdmission } from "./write-admission.mts";
 export function createRuntime(env: NodeJS.ProcessEnv, platformIp?: (req: HttpRequest) => string | undefined, afterCardJob?: () => void) {
   const origin = env.B2C_ORIGIN;
   if (!origin) throw new Error("B2C_ORIGIN is required");
-  const settings = env.B2C_PAYMENT_MODE ? loadPaymentConfig(env, !platformIp) : null;
+  const settings = env.B2C_PAYMENT_MODE ? loadRuntimePaymentConfig(env, !platformIp) : null;
   if (platformIp && !settings) throw new Error("Sandbox config required for the isolated hosted runtime");
   const disposableLoopback = env.NODE_ENV !== "production" && env.B2C_DB_FIXTURES === "disposable-loopback" &&
     !platformIp && env.B2C_BIND_HOST !== "0.0.0.0" && databaseTarget(env).local;
@@ -28,11 +28,13 @@ export function createRuntime(env: NodeJS.ProcessEnv, platformIp?: (req: HttpReq
     monthlyCents: Number(env.B2C_AI_MONTHLY_CENTS ?? 0), requestCapCents: Number(env.B2C_AI_REQUEST_CAP_CENTS ?? 0)}) : null;
   const payment = settings ? createPayments(db, settings.provider, settings.tokenKey, origin) : null;
   const rate = productRate(db, env.B2C_PRODUCT_RATE_KEY ?? settings?.tokenKey ?? randomBytes(32));
-  const record = createFunnelRecorder(db, settings ? "sandbox" : "synthetic");
+  const record = createFunnelRecorder(db, settings?.provider.mode ?? "synthetic");
   const recordFunnel: typeof record = async (...args) => {
     if (!await writeAdmission?.()) await record(...args);
   };
   const handler = createAppHandler(createRepository(db), origin, {
+    checkoutPaused: settings?.provider.checkoutEnabled === false,
+    live: settings?.provider.mode === "live",
     serveStatic: !platformIp,
     writeAdmission,
     productRate: (scope, request) => rate(scope, platformIp ? platformIp(request) : request.socket.remoteAddress),
