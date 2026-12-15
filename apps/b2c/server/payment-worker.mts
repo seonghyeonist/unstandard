@@ -26,6 +26,28 @@ export async function runPaymentJobs(db: Database, payment: Payments, send: Mail
       and checkout_attempt_at is not null and created_at <= ${new Date(+now - 5 * minute).toISOString()}::timestamptz
     on conflict (order_id, kind, revision) do nothing
   `);
+  // Revision zero owns pending settlement. Reuse one paid-order job per
+  // active room and rotate its ID on renewal to fence previous workers.
+  const cutoff = new Date(+now - 60 * minute).toISOString();
+  await db.execute(sql`
+    insert into b2c.jobs as previous (order_id, kind, revision)
+    select o.id, 'reconcile_payment', 1 from b2c.orders o
+    left join b2c.jobs j on j.order_id = o.id and j.kind = 'reconcile_payment' and j.revision = 1
+    where o.payment_mode = ${payment.provider.mode} and o.price_id = ${payment.provider.priceId}
+      and o.state = 'paid' and o.provider_tx is not null and o.checkout_attempt_at is not null
+      and o.paid_at <= ${cutoff}::timestamptz
+      and o.paid_at > ${new Date(+now - roomLifetimeMs).toISOString()}::timestamptz
+      and exists (select 1 from b2c.rooms r where r.order_id = o.id
+        and r.revoked_at is null and r.expires_at > ${stamp}::timestamptz)
+      and (j.id is null or j.finished_at <= ${cutoff}::timestamptz
+        or (j.attempts = 3 and j.lease_until <= ${cutoff}::timestamptz))
+    order by coalesce(j.finished_at, j.lease_until, o.paid_at), o.id
+    limit ${Math.min(25, maxJobs)}
+    on conflict (order_id, kind, revision) do update
+      set id = excluded.id, attempts = 0, lease_until = null, finished_at = null
+      where previous.finished_at <= ${cutoff}::timestamptz
+        or (previous.attempts = 3 and previous.lease_until <= ${cutoff}::timestamptz)
+  `);
   await db.execute(sql`
     update b2c.orders o set payment_review = 'refund_review_undelivered'
     where o.payment_mode = ${payment.provider.mode} and o.state = 'paid' and o.payment_review is null
@@ -50,7 +72,7 @@ export async function runPaymentJobs(db: Database, payment: Payments, send: Mail
     const [job] = await db.transaction(async (tx) => {
       const [next] = (await tx.execute<{id: string}>(sql`
         select j.id from b2c.jobs j join b2c.orders o on o.id = j.order_id
-        where o.payment_mode = ${payment.provider.mode}
+        where o.payment_mode = ${payment.provider.mode} and o.price_id = ${payment.provider.priceId}
           and j.kind in ('reconcile_payment', 'index_payment_email', 'recovery_mail')
           and (o.payment_mode <> 'live' or j.kind <> 'recovery_mail')
           and j.finished_at is null and j.attempts < 3

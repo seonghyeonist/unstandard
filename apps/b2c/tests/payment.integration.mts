@@ -1256,3 +1256,27 @@ test("AI reservations use the paid buyer and a shared monthly ceiling, then rech
   assert.equal((await db.select().from(aiReservations).where(eq(aiReservations.jobId, job.id))).length, 1);
   assert.equal(await store.reserve(job.id, 1), "inactive");
 });
+
+test("a missed refund webhook is caught by the next paid-order sweep without growing the queue", async () => {
+  const {f, api, cookie, orderId, transactionId} = await cardPurchase(new Date("2027-04-01T00:00:00Z"));
+  const run = () => runPaymentJobs(db, f.payment, async () => {}, 200);
+  const sweep = async () => (await db.select().from(jobs).where(eq(jobs.orderId, orderId)))
+    .filter(j => j.kind === "reconcile_payment" && j.revision === 1);
+  f.advance(60);
+  await run();
+  const [first] = await sweep();
+  assert.ok(first?.finishedAt);
+  f.provider.adjustments.set(transactionId, [adjustment(f, transactionId).adjustment]);
+  f.advance(59);
+  await run();
+  assert.equal((await sweep())[0].id, first.id);
+  f.advance(1);
+  await Promise.all([run(), run()]);
+  const current = await sweep();
+  assert.equal(current.length, 1);
+  assert.notEqual(current[0].id, first.id);
+  assert.equal(current[0].attempts, 1);
+  assert.ok(current[0].finishedAt);
+  assert.equal((await db.select().from(orders).where(eq(orders.id, orderId)))[0].state, "refunded");
+  assert.equal((await api.call(card, undefined, {cookie})).status, 410);
+});
