@@ -7,7 +7,7 @@ export async function watchPayments(run: () => Promise<number>, signal: AbortSig
     const started = Date.now();
     let exit = 1;
     try { exit = await run(); } catch { /* never emit raw provider errors */ }
-    if (exit !== 0) {
+    if (exit !== 0 && exit !== 2) {
       report(JSON.stringify({ alert: "payment_worker_failed", failures: ++failures, exit }));
       if (exit === 78) throw new Error("payment_worker_configuration_blocked");
     } else failures = 0;

@@ -286,6 +286,22 @@ test("commit failure rolls back ledger and access, then the same event can be re
   assert.equal((await db.select().from(rooms).where(eq(rooms.orderId, order.orderId))).length, 1);
 });
 
+test("settlement binds the address before a customer changes email", async () => {
+  const f = fixture();
+  const api = await app(f);
+  const order = await api.order();
+  const event = await api.completed(order.orderId, order.transactionId);
+  const settlementEmail = await f.provider.getCustomerEmail(event.payment.customerId);
+  Object.assign(event.payment, {settlementEmail});
+  assert.equal((await api.postEvent(event)).status, 200);
+  f.provider.emails.set(event.payment.customerId, randomUUID() + "@example.test");
+  await assert.rejects(f.payment.indexEmail(order.orderId), /Settlement email changed/);
+  await f.payment.requestRecovery(settlementEmail);
+  const [queued] = await db.select().from(recoveryTokens).where(eq(recoveryTokens.orderId, order.orderId));
+  assert.ok(queued);
+  await assert.rejects(f.payment.sendRecovery(order.orderId, queued.id, async () => assert.fail()), /Settlement email changed/);
+});
+
 test("expired access and wrong email return generic acceptance without recovery tokens", async () => {
   const f = fixture();
   const api = await app(f);
@@ -330,6 +346,9 @@ test("recovery is generic, digest-only, expiring, revocable and consumed once un
     return token;
   }
   const expired = await requestLink();
+  await runPaymentJobs(db, f.payment, async () => assert.fail("delivery paused"), 25, undefined, false);
+  const held = (await db.select().from(jobs).where(eq(jobs.orderId, order.orderId))).find(j => j.kind === "recovery_mail");
+  assert.equal(held?.attempts, 0);
   const repeated = await Promise.all([1, 2].map(() => api.call("/recovery/request", { email })));
   assert.ok(repeated.every(response => response.status === 202));
   assert.equal((await db.select().from(recoveryTokens).where(eq(recoveryTokens.orderId, order.orderId))).length, 1);
@@ -1279,7 +1298,7 @@ test("AI reservations use the paid buyer and a shared monthly ceiling, then rech
 
 test("a missed refund webhook is caught by the next paid-order sweep without growing the queue", async () => {
   const {f, api, cookie, orderId, transactionId} = await cardPurchase(new Date("2027-04-01T00:00:00Z"));
-  const run = () => runPaymentJobs(db, f.payment, async () => {}, 200);
+  const run = () => runPaymentJobs(db, f.payment, async () => {}, 200, undefined, false);
   const sweep = async () => (await db.select().from(jobs).where(eq(jobs.orderId, orderId)))
     .filter(j => j.kind === "reconcile_payment" && j.revision === 1);
   f.advance(60);

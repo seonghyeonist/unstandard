@@ -42,16 +42,20 @@ async function runOnce() {
     try {
       const payment = createPayments(db, config.provider, config.tokenKey, config.origin);
       const started = Date.now();
-      const result = await runPaymentJobs(db, payment, send, undefined, writeAdmission);
+      const result = await runPaymentJobs(db, payment, send, undefined, writeAdmission, !deliveryUnavailable);
       const queue = await paymentBacklog(db, payment);
       const metrics = { deliveryUnavailable, ...result, ...queue, durationMs: Date.now() - started };
       if (deliveryUnavailable || queue.dead || queue.disabled || result.retryable || result.exhausted || queue.ready || queue.overdue ||
           result.finished >= 25 || metrics.durationMs >= 60_000) {
         console.error(JSON.stringify({alert: "payment_jobs_attention", ...metrics}));
       }
-      if (deliveryUnavailable) throw new Error("delivery_configuration_missing");
-      if (queue.dead || queue.disabled) throw new Error("payment_jobs_stalled");
       if (result.exhausted || result.retryable) throw new Error("payment_jobs_incomplete");
+      if (deliveryUnavailable || queue.dead || queue.disabled) {
+        // Cron still sees failure. The supervisor keeps refund sweeps on schedule.
+        console.error(JSON.stringify({alert:"payment_jobs_stalled", deliveryUnavailable}));
+        process.exitCode = 2;
+        return {...metrics, status:"FAIL"};
+      }
       return metrics;
     } finally {
       await pool.end();

@@ -10,7 +10,7 @@ export type OrderReference = { id: string; createdAt: Date };
 export type Payment = {
   id: string; orderId: string | null; status: string; currency: string;
   priceId: string | null; quantity: number; unitSubtotal: string | null;
-  customerId: string | null; paidAt: Date | null; checkoutUrl?: string;
+  customerId: string | null; settlementEmail?: string | null; paidAt: Date | null; checkoutUrl?: string;
 };
 export type Adjustment = { orderId?: string; transactionId: string; action: string; status: string; type: string; currency: string };
 export type PaymentEvent = { id: string; type: string; occurredAt: Date } &

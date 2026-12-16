@@ -109,7 +109,7 @@ if (button) {
       } else {
         const [code] = await post("recovery/request", {email: form.email.value});
         if (code !== 202) throw new Error();
-        say("If the purchase is eligible, your request will be processed. Test notifications cannot restore access.", "복구 가능한 주문이라면 요청을 처리해요. 시험 알림만으로는 접근을 복구할 수 없어요.");
+        say("If the purchase is eligible, your request will be processed. Only use a link you requested. It expires 15 minutes after issue.", "복구 가능한 주문이라면 요청을 처리해요. 직접 요청한 링크만 발급 후 15분 안에 사용하세요.");
       }
     } catch { say("Recovery unavailable. Contact support.", "복구할 수 없어요. 지원 창구로 문의해 주세요."); }
   };

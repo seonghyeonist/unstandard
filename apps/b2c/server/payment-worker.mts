@@ -37,7 +37,7 @@ export async function paymentBacklog(db: Database, payment: Payments) {
 
 // The attempt number fences late workers after re-lease. External sinks also dedupe by message ID.
 export async function runPaymentJobs(db: Database, payment: Payments, send: MailSink, maxJobs = 25,
-  writeAdmission?: WriteAdmission) {
+  writeAdmission?: WriteAdmission, deliveryReady = true) {
   async function admit() {
     const denied = await writeAdmission?.();
     if (denied) throw new Error(denied);
@@ -105,6 +105,7 @@ export async function runPaymentJobs(db: Database, payment: Payments, send: Mail
         select j.id from b2c.jobs j join b2c.orders o on o.id = j.order_id
         where o.payment_mode = ${payment.provider.mode} and o.price_id = ${payment.provider.priceId}
           and j.kind in ('reconcile_payment', 'index_payment_email', 'recovery_mail')
+          and (${deliveryReady}::boolean or j.kind = 'reconcile_payment')
           and (${mailEnabled(payment)}::boolean or j.kind <> 'recovery_mail')
           and j.finished_at is null and j.attempts < 3
           and (j.lease_until is null or j.lease_until <= ${startedAt.toISOString()}::timestamptz)

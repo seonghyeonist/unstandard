@@ -154,7 +154,10 @@ export function createPayments(db: Database, provider: PaymentProvider, key: str
       !payment.customerId) throw new PaymentError(422, "invalid_settlement");
     if (order.state === "paid") return;
 
-    await tx.update(orders).set({ state: "paid", paidAt: payment.paidAt, customerId: payment.customerId })
+    // Bind recovery to the checkout before asynchronous customer lookup.
+    const address = payment.settlementEmail && normalizeEmail(payment.settlementEmail);
+    await tx.update(orders).set({ state: "paid", paidAt: payment.paidAt, customerId: payment.customerId,
+      emailDigest: address ? hash("email", address) : null })
       .where(eq(orders.id, order.id));
     const [room] = await tx.insert(rooms).values({
       orderId: order.id, expiresAt: new Date(payment.paidAt.getTime() + roomLifetimeMs),
@@ -298,7 +301,9 @@ export function createPayments(db: Database, provider: PaymentProvider, key: str
     if (!matches(order) || order.state !== "paid" || !order.customerId) return;
     const email = normalizeEmail(await provider.getCustomerEmail(order.customerId));
     if (!email) throw new Error("Invalid provider email");
-    await db.update(orders).set({ emailDigest: hash("email", email) })
+    if (order.emailDigest && order.emailDigest !== hash("email", email)) throw new Error("Settlement email changed");
+    if (!order.emailDigest && provider.mode !== "synthetic") throw new Error("Settlement email unavailable");
+    if (!order.emailDigest) await db.update(orders).set({ emailDigest: hash("email", email) })
       .where(and(eq(orders.id, order.id), eq(orders.state, "paid"), eq(orders.customerId, order.customerId), isNull(orders.emailDigest)));
     if (!send) return;
     const allowed = await db.transaction(async (tx) => {

@@ -110,6 +110,7 @@ class PolarProvider<M extends "live" | "sandbox"> implements PaymentProvider {
         !item.product_price_id || item.amount !== cents || item.proration ||
         !payment.orderId || !validPayment(payment, payment.orderId, this.priceId)) throw new Error("polar_order_mismatch");
     return { ...payment, status: order.paid ? "completed" : "draft", customerId: order.customer_id,
+      settlementEmail: checkout.customer_id === order.customer_id ? checkout.customer_email : null,
       paidAt: order.paid ? paidAt : null };
   }
 
