@@ -45,7 +45,7 @@ async function readObject(req: HttpRequest): Promise<Record<string, unknown>> {
 }
 
 export function createPaymentHandler(payment: Payments, origin: string, platformIp?: (req: HttpRequest) => string | undefined,
-  onCheckoutOpen?: (orderId: string) => Promise<void>, writeAdmission?: WriteAdmission) {
+  onCheckoutOpen?: (orderId: string) => Promise<void>, writeAdmission?: WriteAdmission, liveRecovery = false) {
   async function admit() {
     const denied = await writeAdmission?.();
     if (denied) throw new PaymentError(503, denied);
@@ -130,7 +130,7 @@ export function createPaymentHandler(payment: Payments, origin: string, platform
       if (isRequest) {
         const email = typeof input.email === "string" ? normalizeEmail(input.email) : null;
         if (!email || Object.keys(input).length !== 1) throw new PaymentError(422, "invalid_input");
-        if (payment.provider.mode === "live") throw new PaymentError(503, "delivery_unavailable");
+        if (payment.provider.mode === "live" && !liveRecovery) throw new PaymentError(503, "delivery_unavailable");
         await payment.requestRecovery(email);
         json(res, 202, { received: true });
       } else {

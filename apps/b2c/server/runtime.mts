@@ -46,7 +46,8 @@ export function createRuntime(env: NodeJS.ProcessEnv, platformIp?: (req: HttpReq
       }
     },
     payment: payment ? createPaymentHandler(payment, origin, platformIp,
-      (orderId) => recordFunnel("checkout_open", orderId), writeAdmission) : undefined,
+      (orderId) => recordFunnel("checkout_open", orderId), writeAdmission,
+      env.B2C_LIVE_RECOVERY_CONFIRM === "queue-b2c-live") : undefined,
   });
   return { pool, handler, async sweepCardJobs() {
     if (await writeAdmission?.()) return null;

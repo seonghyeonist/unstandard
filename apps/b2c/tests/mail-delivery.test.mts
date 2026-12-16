@@ -64,3 +64,29 @@ test("support offers localized requests only for a configured mailbox", () => {
   assert.match(renderHelp(false, to), /mailto:inbox@example.test/);
   assert.doesNotMatch(renderHelp(false, to + "?bcc=bad"), /mailto:|bcc/);
 });
+
+test("transactional links bind mode, recipient, origin and kind across retries", async () => {
+  for (const live of [true, false]) {
+    const origin = live ? "https://unstandard.app" : "https://fixture.example.test";
+    const settings = live ? {B2C_PAYMENT_MODE:"live", NODE_ENV:"production", B2C_ORIGIN:origin,
+      B2C_LIVE_MAIL_CONFIRM:"deliver-b2c-live", B2C_LIVE_MAIL_FROM:env.B2C_TEST_MAIL_FROM,
+      B2C_LIVE_RESEND_KEY:"fixture"} : {...env, B2C_ORIGIN:origin, B2C_TEST_MAIL_TRANSPORT:"resend-recovery"};
+    const calls: Request[] = [];
+    const sink = await createMailSink(settings, live, async (url, init) => {
+      calls.push(new Request(url, init));
+      if (calls.length === 1) throw new Error("private");
+      return Response.json({id:randomUUID()});
+    });
+    const link = {...message, url:origin + "/recover?lang=ko#token=" + "x".repeat(43)};
+    await assert.rejects(sink({...link,url:link.url.replace(origin, origin + ".invalid")}));
+    await assert.rejects(sink({...link,kind:"purchase"}));
+    if (!live) await assert.rejects(sink({...link,to:"other@example.test"}));
+    await assert.rejects(sink(link), /^Error: delivery_unconfirmed$/);
+    await sink(link);
+    await sink({...link,kind:"purchase",url:origin + "/recover?lang=en"});
+    assert.equal(calls.length,3);
+    assert.equal(calls[0].headers.get("Idempotency-Key"),calls[1].headers.get("Idempotency-Key"));
+    assert.ok((await calls[1].json()).text.includes("15분"));
+    assert.ok((await calls[2].json()).text.includes("14 days"));
+  }
+});
