@@ -286,6 +286,23 @@ test("commit failure rolls back ledger and access, then the same event can be re
   assert.equal((await db.select().from(rooms).where(eq(rooms.orderId, order.orderId))).length, 1);
 });
 
+test("expired access and wrong email return generic acceptance without recovery tokens", async () => {
+  const f = fixture();
+  const api = await app(f);
+  const order = await api.order();
+  const event = await api.completed(order.orderId, order.transactionId);
+  assert.equal((await api.postEvent(event)).status, 200);
+  await f.payment.indexEmail(order.orderId);
+  const email = await f.provider.getCustomerEmail(event.payment.customerId);
+  const wrong = await api.call("/recovery/request", { email: randomUUID() + "@example.test" });
+  f.advance(14 * 24 * 60 + 1);
+  const expired = await api.call("/recovery/request", { email });
+  assert.equal(expired.status, 202);
+  assert.equal(wrong.status, 202);
+  assert.deepEqual(expired.body, wrong.body);
+  assert.equal((await db.select().from(recoveryTokens).where(eq(recoveryTokens.orderId, order.orderId))).length, 0);
+});
+
 test("recovery is generic, digest-only, expiring, revocable and consumed once under concurrency", async () => {
   const f = fixture();
   const api = await app(f);
@@ -313,6 +330,9 @@ test("recovery is generic, digest-only, expiring, revocable and consumed once un
     return token;
   }
   const expired = await requestLink();
+  const repeated = await Promise.all([1, 2].map(() => api.call("/recovery/request", { email })));
+  assert.ok(repeated.every(response => response.status === 202));
+  assert.equal((await db.select().from(recoveryTokens).where(eq(recoveryTokens.orderId, order.orderId))).length, 1);
   f.advance(15);
   assert.equal((await api.call("/recovery/claim", { token: expired })).status, 404);
   const token = await requestLink();

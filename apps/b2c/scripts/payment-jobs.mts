@@ -30,7 +30,12 @@ async function runOnce() {
     } else allowWrites("reconcile-b2c-sandbox");
     const config = live ? loadRuntimePaymentConfig(process.env, true) : loadPaymentConfig(process.env, true);
     if (!config || config.provider.mode !== (live ? "live" : "sandbox")) throw new Blocked("payment_mode_mismatch");
-    const send = await createMailSink(process.env, live);
+    // Delivery configuration errors must not suspend refund checks.
+    let deliveryUnavailable = false;
+    const send = await createMailSink(process.env, live).catch(() => {
+      deliveryUnavailable = true;
+      return async () => { throw new Error("delivery_configuration_missing"); };
+    });
     const writeAdmission = createWriteAdmission(process.env, !live && process.env.NODE_ENV !== "production" &&
       process.env.B2C_DB_FIXTURES === "disposable-loopback" && databaseTarget().local);
     const { db, pool } = connectDatabase();
@@ -39,11 +44,12 @@ async function runOnce() {
       const started = Date.now();
       const result = await runPaymentJobs(db, payment, send, undefined, writeAdmission);
       const queue = await paymentBacklog(db, payment);
-      const metrics = { ...result, ...queue, durationMs: Date.now() - started };
-      if (queue.dead || queue.disabled || result.retryable || result.exhausted || queue.ready || queue.overdue ||
+      const metrics = { deliveryUnavailable, ...result, ...queue, durationMs: Date.now() - started };
+      if (deliveryUnavailable || queue.dead || queue.disabled || result.retryable || result.exhausted || queue.ready || queue.overdue ||
           result.finished >= 25 || metrics.durationMs >= 60_000) {
         console.error(JSON.stringify({alert: "payment_jobs_attention", ...metrics}));
       }
+      if (deliveryUnavailable) throw new Error("delivery_configuration_missing");
       if (queue.dead || queue.disabled) throw new Error("payment_jobs_stalled");
       if (result.exhausted || result.retryable) throw new Error("payment_jobs_incomplete");
       return metrics;
