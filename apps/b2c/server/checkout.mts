@@ -74,15 +74,17 @@ if (button) {
   };
 } else {
   const form = document.querySelector("form");
-  let token;
+  const submit = form.querySelector("button");
+  let token, pending = false, linkVersion = 0;
   document.querySelector("h1").textContent = words("Recover access", "구매 접근 복구");
   function showForm(value) {
     token = value;
     form.querySelector("label").hidden = Boolean(token);
     form.querySelector("input").required = !token;
-    form.querySelector("button").textContent = token ? words("Recover", "복구하기") : words("Send recovery link", "복구 링크 받기");
+    submit.textContent = token ? words("Recover", "복구하기") : words("Send recovery link", "복구 링크 받기");
   }
   function readLink() {
+    linkVersion++;
     const value = new URLSearchParams(location.hash.slice(1)).get("token");
     history.replaceState(null, "", location.pathname + location.search);
     status.textContent = "";
@@ -93,11 +95,14 @@ if (button) {
   window.addEventListener("hashchange", readLink);
   form.onsubmit = async (event) => {
     event.preventDefault();
+    if (pending) return;
+    pending = submit.disabled = true;
+    const version = linkVersion;
+    let navigating = false;
     try {
       if (token) {
-        const submitted = token;
         const [code] = await post("recovery/claim", {token});
-        if (submitted !== token) return;
+        if (version !== linkVersion) return;
         if (code === 404 || code === 422) {
           showForm(null);
           say("This link is unavailable. Enter your email for a new link.", "사용할 수 없는 링크예요. 이메일을 입력해 새 링크를 요청해 주세요.");
@@ -106,12 +111,18 @@ if (button) {
         }
         if (code !== 200) throw new Error();
         location.assign("/card?lang=" + (korean ? "ko" : "en"));
+        navigating = true;
       } else {
         const [code] = await post("recovery/request", {email: form.email.value});
+        if (version !== linkVersion) return;
         if (code !== 202) throw new Error();
         say("If the purchase is eligible, your request will be processed. Only use a link you requested. It expires 15 minutes after issue.", "복구 가능한 주문이라면 요청을 처리해요. 직접 요청한 링크만 발급 후 15분 안에 사용하세요.");
       }
-    } catch { say("Recovery unavailable. Contact support.", "복구할 수 없어요. 지원 창구로 문의해 주세요."); }
+    } catch {
+      if (version === linkVersion) say("Recovery unavailable. Contact support.", "복구할 수 없어요. 지원 창구로 문의해 주세요.");
+    } finally {
+      if (!navigating) pending = submit.disabled = false;
+    }
   };
 }
 `;
