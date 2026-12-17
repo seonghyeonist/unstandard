@@ -1,14 +1,20 @@
 // Trusted supervisor only. Send one JSON object over an anonymous stdin pipe,
 // never via argv, shell literals, a file, or CI output. Close the writer at EOF.
 // Use a fresh process per role. The webhook listener runs separately.
-import { fstatSync } from "node:fs";
+import { constants, fstatSync } from "node:fs";
+import { Socket } from "node:net";
 import { databaseTarget } from "../db/client.mts";
 import { loadPaymentConfig } from "../server/payment-config.mts";
 import { checkoutPrerequisites } from "./sandbox-helpers.mts";
 
 async function receive() {
   const input = fstatSync(0);
-  if (!input.isFIFO() && !input.isSocket()) throw new Error();
+  // Windows libuv marks anonymous stdio pipes with S_IFIFO, while Stats.isFIFO()
+  // returns false there. Also require Node's pipe/socket stream, never a file or TTY.
+  const windowsPipe = process.platform === "win32" &&
+    (input.mode & constants.S_IFMT) === constants.S_IFIFO &&
+    process.stdin instanceof Socket && !process.stdin.isTTY;
+  if (!input.isFIFO() && !input.isSocket() && !windowsPipe) throw new Error();
   const timer = setTimeout(() => process.stdin.destroy(new Error()), 5000);
   const data = Buffer.alloc(8192);
   let size = 0;
