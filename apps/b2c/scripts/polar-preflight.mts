@@ -1,4 +1,5 @@
 import { connectDatabase } from "../db/client.mts";
+import { paymentEvents } from "../db/schema.mts";
 import { loadPaymentConfig } from "../server/payment-config.mts";
 import { Blocked, checkoutPrerequisites, required, summarize } from "./sandbox-helpers.mts";
 import { reconcileSandboxHistory } from "./polar-checkout-reconciliation.mts";
@@ -10,9 +11,9 @@ await summarize("polar_sandbox_preflight", async () => {
   const checkout = process.argv.includes("--checkout");
   if (checkout) {
     checkoutPrerequisites(origin);
-    const { pool } = connectDatabase();
+    const { pool, db } = connectDatabase();
     try {
-      await pool.query("select id from b2c.payment_events limit 0");
+      await db.select({ id: paymentEvents.id }).from(paymentEvents).limit(0);
     } catch {
       throw new Blocked("sandbox_ledger_unavailable_before_checkout");
     } finally {
