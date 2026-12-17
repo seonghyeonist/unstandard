@@ -108,6 +108,13 @@ await summarize("polar_sandbox_checkout_refund", async () => {
   await provider.validateCatalog();
   stage("sandbox_catalog");
   const browser = await chromium.launch({
+    // The verifier needs both Polar tokens and DB access. Chromium needs none of them.
+    env: Object.fromEntries(
+      ["PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR", "DISPLAY", "XAUTHORITY",
+        "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "SystemRoot", "USERPROFILE", "TEMP", "TMP"]
+        .map((key) => [key, process.env[key]] as const)
+        .filter(([, value]) => value !== undefined),
+    ),
     executablePath: process.env.B2C_BROWSER,
     headless: process.env.B2C_BROWSER_HEADED !== "1",
   })
