@@ -14,7 +14,7 @@ concurrency:
 jobs:
   fixture:
     if: github.repository == 'seonghyeonist/unstandard' && github.event.repository.private == false && !github.event.deleted && contains(github.event.head_commit.message, '[b2c-https-fixture]')
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 6
     defaults:
       run:
@@ -47,4 +47,17 @@ jobs:
           npm ci --no-audit --no-fund
           npm run build
           npm run db:migrate
-          B2C_LOCALHOST_RUN=1 timeout --kill-after=8s 150s node scripts/verify-protected-https.mts
+          # Public standard runner, no account token or durable tunnel.
+          client="$RUNNER_TEMP/cloudflared"
+          release="$RUNNER_TEMP/cloudflared-release.json"
+          curl -fsSL --proto '=https' --max-time 20 https://api.github.com/repos/cloudflare/cloudflared/releases/latest -o "$release"
+          asset=cloudflared-linux-arm64
+          url=$(jq -er --arg a "$asset" '.assets[] | select(.name == $a) | .browser_download_url' "$release")
+          digest=$(jq -er --arg a "$asset" '.assets[] | select(.name == $a) | .digest' "$release")
+          [[ "$url" == https://github.com/cloudflare/cloudflared/releases/download/*/"$asset" ]]
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          curl -fsSL --proto '=https' --max-time 45 "$url" -o "$client"
+          echo "${digest#sha256:}  $client" | sha256sum -c -
+          chmod 700 "$client"
+          "$client" --version
+          B2C_CLOUDFLARED="$client" timeout --kill-after=8s 150s node scripts/verify-protected-https.mts
