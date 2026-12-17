@@ -22,6 +22,8 @@ test("private Sandbox input reaches the real config loaders and fails closed", (
   probe("preflight", verifier, true);
   probe("checkout", verifier, true);
   probe("app", verifier, false);
+  probe("app", { ...app, B2C_POLAR_WEBHOOK_SECRET: app.B2C_POLAR_ACCESS_TOKEN }, false);
+  probe("checkout", { ...verifier, B2C_POLAR_WEBHOOK_SECRET: verifier.B2C_POLAR_E2E_REFUND_TOKEN }, false);
   probe("checkout", app, false);
   probe("checkout", { ...verifier, B2C_POLAR_E2E_REFUND_TOKEN: app.B2C_POLAR_ACCESS_TOKEN }, false);
   probe("app", app, false, { B2C_POLAR_E2E_WEBHOOK_TOKEN: randomUUID() });

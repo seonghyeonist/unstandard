@@ -46,6 +46,8 @@ try {
     if (typeof value !== "string" || !value || /[\s\0]/.test(value)) throw new Error();
     process.env[key] = value;
   }
+  if (/^polar_oat_/i.test(process.env.B2C_POLAR_WEBHOOK_SECRET ?? "") ||
+      new Set(Object.values(values)).size !== keys.length) throw new Error();
   if (!databaseTarget().local) throw new Error();
   const { origin } = loadPaymentConfig(process.env, true);
   if (!app) checkoutPrerequisites(origin);
