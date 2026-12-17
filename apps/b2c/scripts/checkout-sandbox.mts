@@ -1,3 +1,4 @@
+import { reconcileSandboxHistory } from "./polar-checkout-reconciliation.mts";
 import { randomUUID } from "node:crypto";
 import { chromium, type BrowserContext, type Page } from "@playwright/test";
 import { createPolar } from "@polar-sh/sdk/2026-10";
@@ -140,6 +141,9 @@ await summarize("polar_sandbox_checkout_refund", async () => {
     const before = await context.request.get(origin + "/api/b2c/me/card");
     stage("unpaid_card_api", before.status() === 401 ? "PASS" : "FAIL", before.status());
     if (before.status() !== 401) throw new Error("unpaid_card_access_expected_401");
+    const history = await reconcileSandboxHistory(provider.client, organizationId, required("B2C_POLAR_PRODUCT_ID"));
+    if (!history.ready_for_rehearsal) throw new Blocked("previous_sandbox_checkout_requires_reconciliation");
+    stage("prior_sandbox_history_verified");
     const orderPath = origin + "/api/b2c/orders";
     let order: { status: number; orderId?: string; transactionId?: string; checkoutUrl?: string } | undefined;
     await page.route(orderPath, async (route) => {
