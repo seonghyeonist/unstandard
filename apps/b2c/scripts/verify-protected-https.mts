@@ -171,13 +171,24 @@ try {
   console.info(JSON.stringify({revision, issuedHost: new URL(origin).hostname}));
   let ready = false;
   let lastStatus: number | undefined;
-  for (let n = 0; n < 18 && !ready; n++) {
-    const response = await probe(origin, "/readyz").catch(() => null);
+  const deadline = Date.now() + 80_000;
+  const states = new Set<string>();
+  while (!ready && Date.now() < deadline) {
+    const response = await fetch(origin + "/readyz", {
+      redirect: "manual", signal: AbortSignal.timeout(4000),
+    }).catch((error: unknown) => {
+      const cause = error instanceof Error ? error.cause : null;
+      const code = cause && typeof cause === "object" && "code" in cause ? String(cause.code) : "";
+      states.add(/^[A-Z0-9_]{1,48}$/.test(code) ? code : "network");
+      return null;
+    });
+    if (response) states.add(String(response.status));
     lastStatus = response?.status;
     ready = response?.status === 401 && response.headers.get("x-b2c-fixture") === fixtureId;
     await response?.body?.cancel();
     if (!ready) await delay(2000);
   }
+  console.info(JSON.stringify({readiness: [...states]}));
   assert.ok(ready, "protected_https_rehearsal_not_ready:" + (lastStatus ?? "network"));
   const readyResponse = await probe(origin, "/readyz", true);
   assert.equal(readyResponse.status, 204);
