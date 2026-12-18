@@ -1,18 +1,16 @@
 import assert from "node:assert/strict";
 import {execFileSync, spawn, type ChildProcess} from "node:child_process";
-import {randomBytes} from "node:crypto";
+import {randomBytes, randomUUID} from "node:crypto";
 import {once} from "node:events";
 import {mkdtempSync, rmSync, writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {createServer} from "node:http";
 import {setTimeout as delay} from "node:timers/promises";
-import {databaseTarget} from "../db/client.mts";
+import {connectDatabase, databaseTarget} from "../db/client.mts";
 import {createRuntime} from "../server/runtime.mts";
 import {hasSandboxAccess, sandboxAuthChallenge} from "../server/sandbox-access.mts";
 
-import {randomUUID} from "node:crypto";
-import {connectDatabase} from "../db/client.mts";
 import {createAppHandler} from "../server/http.mts";
 import {createRepository} from "../server/repository.mts";
 import {createPayments} from "../server/payments.mts";
@@ -37,7 +35,9 @@ async function verifyRecovery(origin: string) {
   try {
     const provider = new SyntheticPaymentProvider(randomUUID(), () => new Date());
     const email = "buyer@example.invalid";
-    const payment = createPayments(db, provider, randomBytes(32).toString("hex"), origin);
+    let advanceMs = 0;
+    const payment = createPayments(db, provider, randomBytes(32).toString("hex"), origin,
+      () => new Date(Date.now() + advanceMs));
     const repo = createRepository(db);
     const owner = randomBytes(32).toString("hex");
     const order = await payment.createOrder(randomUUID(), owner, "ko");
@@ -93,7 +93,10 @@ async function verifyRecovery(origin: string) {
     assert.equal((await call(link.pathname + link.search)).status, 200);
     const payload = {token: link.hash.slice(7)};
     stage = "consume";
-    const first = await call(claimPath, payload);
+    const attempts = await Promise.all([call(claimPath, payload), call(claimPath, payload)]);
+    const [first, second] = attempts.sort((a, b) => a.status - b.status);
+    assert.equal(second.status, 404);
+    assert.ok(!second.headers.has("set-cookie"));
     assert.equal(first.status, 200);
     assert.ok((await first.json()).roomId === buyer.roomId);
     const cookie = first.headers.get("set-cookie");
@@ -107,8 +110,19 @@ async function verifyRecovery(origin: string) {
     assert.equal(replay.status, 404);
     assert.ok(!replay.headers.has("set-cookie"));
     assert.equal((await call(cardPath)).status, 401);
+    stage = "expiry";
+    assert.equal((await call(requestPath, {email})).status, 202);
+    await runPaymentJobs(db, payment, sink);
+    assert.equal(messages.length, 2);
+    const next = new URL(messages[1].trim().split("\n").at(-1)!);
+    if (next.origin !== origin || next.pathname + next.search !== "/recover?lang=ko" ||
+        !/^#token=[a-zA-Z0-9_-]{43}$/.test(next.hash) || next.hash === link.hash) throw new Error();
+    advanceMs = 15 * 60_000 + 1;
+    const expired = await call(claimPath, {token: next.hash.slice(7)});
+    assert.equal(expired.status, 404);
+    assert.ok(!expired.headers.has("set-cookie"));
     console.info(JSON.stringify({revision, transport: "in-memory-resend-mock", externalDelivery: false,
-      requests: 2, recoveryMessages: 1, wrongOrigin: 403, claim: 200, sameCard: true, replay: 404, anonymous: 401}));
+      initialRequests: 2, initialMessages: 1, simultaneousClaims: [200, 404], expiredAfter15m: 404, wrongOrigin: 403, claim: 200, sameCard: true, replay: 404, anonymous: 401}));
   } catch (error) {
     // Assertion diffs, request bodies and provider exceptions can contain bearer material.
     const status = error instanceof assert.AssertionError && typeof error.actual === "number" ? error.actual : undefined;
