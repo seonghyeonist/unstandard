@@ -15,7 +15,7 @@
     "start": "node server/start.mts",
     "db:generate": "drizzle-kit generate --config drizzle.config.mts",
     "db:migrate": "node scripts/migrate.mts",
-    "test:db": "node --test tests/*.integration.mts",
+    "test:db": "node --test --test-concurrency=1 tests/*.integration.mts",
     "b2c:test:unit": "node scripts/test-summary.mts unit",
     "b2c:test:db": "node scripts/test-summary.mts db",
     "b2c:test:payment:synthetic": "node scripts/test-summary.mts synthetic",

@@ -36,6 +36,13 @@
       "when": 1795907576289,
       "tag": "0004_product_funnel",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1797300000000,
+      "tag": "0005_live_payment",
+      "breakpoints": true
     }
   ]
 }

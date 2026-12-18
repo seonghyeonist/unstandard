@@ -12,9 +12,11 @@ import type { PairOperation } from "./pair-repository.mts";
 import { servePair } from "./pair-page.mts";
 import { serveInvite } from "./invite-page.mts";
 import { servePersonalCard } from "./personal-card-page.mts";
+import { renderHelp } from "./support.mts";
 import { serveCheckout } from "./checkout.mts";
 import { landingPolicy, renderLanding } from "../src/landing.mjs";
 import { isAiGoal } from "./ai-jobs.mts";
+import type { WriteAdmission } from "./write-admission.mts";
 
 const root = new URL("../dist/", import.meta.url);
 const assets = new Map([
@@ -58,12 +60,15 @@ async function readUpdate(req: HttpRequest) {
 }
 
 type AppOptions = {
+  live?: boolean;
+  checkoutPaused?: boolean;
   payment?: ReturnType<typeof createPaymentHandler>;
   serveStatic?: boolean;
   recordFunnel?: ReturnType<typeof createFunnelRecorder>;
   productRate?: (scope: ProductRateScope, request: HttpRequest) => Promise<number>;
   runCardJob?: (orderId: string) => Promise<void>;
   ai?: {wake: () => void};
+  writeAdmission?: WriteAdmission;
 };
 
 export function createAppHandler(repository: Repository, origin: string, options: AppOptions = {}) {
@@ -79,7 +84,15 @@ export function createAppHandler(repository: Repository, origin: string, options
     try {
       const page = path === "/api/b2c/checkout" ? "/checkout" : path === "/api/b2c/recover" ? "/recover" : path;
       if (servePersonalCard(req, res, path) || serveInvite(req, res, path) || servePair(req, res, path)) return;
-      if (options.payment && serveCheckout(req, res, page)) return;
+      if (options.payment && serveCheckout(req, res, page, options.live, options.checkoutPaused)) return;
+      if ((path === "/help" || path === "/api/b2c/help") && (req.method === "GET" || req.method === "HEAD")) {
+        const ko = new URLSearchParams(req.url?.split("?", 2)[1]).get("lang") === "ko";
+        res.writeHead(200, {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
+          "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff",
+          "Content-Security-Policy": "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"});
+        res.end(req.method === "HEAD" ? undefined : renderHelp(ko, process.env.B2C_SUPPORT_EMAIL));
+        return;
+      }
       if (options.payment && await options.payment(req, res, path)) return;
       if ((path === "/" || path === "/api/b2c/landing") && (req.method === "GET" || req.method === "HEAD")) {
         const query = new URLSearchParams(req.url?.split("?", 2)[1]);
@@ -88,7 +101,7 @@ export function createAppHandler(repository: Repository, origin: string, options
         res.writeHead(200, {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
           "Referrer-Policy": "no-referrer", "Content-Security-Policy": landingPolicy,
           "X-Content-Type-Options": "nosniff"});
-        res.end(req.method === "HEAD" ? undefined : renderLanding(locale, Boolean(options.payment)));
+        res.end(req.method === "HEAD" ? undefined : renderLanding(locale, Boolean(options.payment) && !options.checkoutPaused));
         return;
       }
       const asset = options.serveStatic === false ? undefined : assets.get(path);
@@ -118,6 +131,11 @@ export function createAppHandler(repository: Repository, origin: string, options
       }
       if (isWrite && req.headers.origin !== expectedOrigin.origin) return json(res, 403, {error: "origin"});
       const digest = readSessionCookie(req.headers.cookie);
+      if (!inviteClaim && !digest) return json(res, 401, {error: "unauthenticated"});
+      if (isWrite && options.writeAdmission) {
+        const denied = await options.writeAdmission();
+        if (denied) return json(res, 503, {error: denied});
+      }
       const scope = inviteClaim ? "invite-claim" : invite ? "invite-create" :
         cardInput ? "card-input" : pair?.[1] ? "pair-write" : null;
       if (scope && options.productRate && (inviteClaim || digest)) {

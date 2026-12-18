@@ -6,25 +6,35 @@ type Settings = { accessToken: string; organizationId: string; productId: string
 export const polarEvents = ["order.paid", "order.updated", "order.refunded", "refund.created", "refund.updated"] as const;
 
 export function hostedSandboxCheckout(value: string) {
+  return hostedCheckout(value, "sandbox");
+}
+
+export function hostedCheckout(value: string, mode: "live" | "sandbox") {
+  const hosts = mode === "live" ? ["polar.sh", "buy.polar.sh"] : ["sandbox.polar.sh", "buy.sandbox.polar.sh"];
   const url = new URL(value);
   if (url.protocol !== "https:" || url.port || url.username || url.password ||
-      !["sandbox.polar.sh", "buy.sandbox.polar.sh"].includes(url.hostname) ||
-      !url.pathname.startsWith("/checkout/")) throw new Error("invalid_sandbox_checkout_url");
+      !hosts.includes(url.hostname) ||
+      !url.pathname.startsWith("/checkout/")) throw new Error("invalid_" + mode + "_checkout_url");
   return url.href;
 }
 
-export class PolarSandboxProvider implements PaymentProvider {
-  readonly mode = "sandbox";
+class PolarProvider<M extends "live" | "sandbox"> implements PaymentProvider {
+  readonly mode: M;
+  readonly checkoutEnabled: boolean;
   get priceId() { return this.settings.productId; }
   readonly client;
   private readonly settings: Settings;
 
-  constructor(settings: Settings) {
+  constructor(settings: Settings, mode: M, checkoutEnabled: boolean) {
+    this.mode = mode;
+    this.checkoutEnabled = checkoutEnabled;
     if (!/^polar_oat_[a-z0-9_-]+$/i.test(settings.accessToken) ||
         !uuidPattern.test(settings.organizationId) || !uuidPattern.test(settings.productId) ||
-        settings.webhookSecret.length < 24) throw new Error("invalid_polar_sandbox_config");
-    this.settings = settings;
-    this.client = createPolar({ accessToken: settings.accessToken, environment: "sandbox", timeout: 10 });
+        settings.webhookSecret.length < 24) throw new Error("invalid_polar_" + mode + "_config");
+    this.settings = Object.freeze({ ...settings });
+    this.client = mode === "sandbox"
+      ? createPolar({ accessToken: settings.accessToken, environment: "sandbox", timeout: 10 })
+      : createPolar({ accessToken: settings.accessToken, environment: "production", timeout: 10 });
   }
 
   async validateCatalog() {
@@ -39,7 +49,7 @@ export class PolarSandboxProvider implements PaymentProvider {
 
   private checkout(checkout: models.Checkout): Payment {
     if (checkout.organization_id !== this.settings.organizationId ||
-        checkout.product_id !== this.priceId || checkout.amount !== cents ||
+        checkout.currency.toUpperCase() !== currency || checkout.product_id !== this.priceId || checkout.amount !== cents ||
         checkout.discount_amount !== 0 || checkout.discount_id || checkout.subscription_id ||
         (checkout.units ?? 1) !== 1 || checkout.seats) throw new Error("polar_checkout_mismatch");
     const orderId = checkout.metadata.b2c_order_id;
@@ -48,11 +58,12 @@ export class PolarSandboxProvider implements PaymentProvider {
       status: checkout.status === "expired" ? "canceled" : "draft",
       currency: checkout.currency.toUpperCase(), priceId: checkout.product_id, quantity: 1,
       unitSubtotal: String(checkout.amount), customerId: checkout.customer_id, paidAt: null,
-      checkoutUrl: checkout.status === "open" ? hostedSandboxCheckout(checkout.url) : undefined,
+      checkoutUrl: checkout.status === "open" ? hostedCheckout(checkout.url, this.mode) : undefined,
     };
   }
 
   async createTransaction(order: OrderReference) {
+    if (!this.checkoutEnabled) throw new Error("checkout_paused");
     return this.checkout(await this.client.checkouts.create({
       products: [this.priceId], currency: "usd", allow_discount_codes: false, allow_trial: false,
       metadata: { b2c_order_id: order.id },
@@ -62,6 +73,7 @@ export class PolarSandboxProvider implements PaymentProvider {
   }
 
   async checkoutUrl(id: string) {
+    if (!this.checkoutEnabled) throw new Error("checkout_paused");
     return this.checkout(await this.client.checkouts.get(id)).checkoutUrl;
   }
 
@@ -98,6 +110,7 @@ export class PolarSandboxProvider implements PaymentProvider {
         !item.product_price_id || item.amount !== cents || item.proration ||
         !payment.orderId || !validPayment(payment, payment.orderId, this.priceId)) throw new Error("polar_order_mismatch");
     return { ...payment, status: order.paid ? "completed" : "draft", customerId: order.customer_id,
+      settlementEmail: checkout.customer_id === order.customer_id ? checkout.customer_email : null,
       paidAt: order.paid ? paidAt : null };
   }
 
@@ -144,6 +157,12 @@ export class PolarSandboxProvider implements PaymentProvider {
   }
 
   async verifyWebhook(body: string, headers: Record<string, string>) {
+    if (this.mode === "live") {
+      const timestamp = headers["webhook-timestamp"];
+      if (!/^\d{10}$/.test(timestamp) || Math.abs(Date.now() / 1000 - Number(timestamp)) > 300) {
+        throw new InvalidWebhook();
+      }
+    }
     let event;
     try {
       event = await webhooks.validateEvent(body, headers, this.settings.webhookSecret);
@@ -180,5 +199,15 @@ export class PolarSandboxProvider implements PaymentProvider {
       return { id, occurredAt, type: "transaction.completed", payment, adjustments: adjustment ? [adjustment] : [] };
     }
     return null;
+  }
+}
+
+export class PolarSandboxProvider extends PolarProvider<"sandbox"> {
+  constructor(settings: Settings) { super(settings, "sandbox", true); }
+}
+
+export class PolarLiveProvider extends PolarProvider<"live"> {
+  constructor(settings: Settings, checkoutEnabled = false) {
+    super(settings, "live", checkoutEnabled === true);
   }
 }

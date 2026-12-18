@@ -1,4 +1,4 @@
-import {createCipheriv, createDecipheriv, randomBytes} from "node:crypto";
+import {createCipheriv, createDecipheriv, createHmac, randomBytes} from "node:crypto";
 import {openRelationshipDeletionLog, relationshipDeletionCheckpoint} from "./relationship-deletion-log.mts";
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -7,6 +7,12 @@ const maxEnvelopeLength = 256 * 1024;
 
 export type Checkpoint = {lineage: string; generation: number; records: number; sha256: string};
 type Envelope = Checkpoint & {encryptedLedger: string};
+export type PublishedCheckpoint = Envelope & {recordTags: string[]; previousReceiptHash: string; receiptHash: string};
+
+export function recoveryRecordTags(ids: readonly string[], lineage: string, key: Buffer) {
+  return ids.map((id) => createHmac("sha256", key)
+    .update("unstandard-recovery-record-v1\0" + lineage + "\0" + id).digest("base64url")).sort();
+}
 
 function context(checkpoint: Checkpoint, key: Buffer) {
   if (key.length !== 32 || !uuid.test(checkpoint.lineage) || !sha256.test(checkpoint.sha256) ||
@@ -61,7 +67,10 @@ export async function sealLocalDeletionLedger(path: string, lineage: string, gen
         }
       }
       const checkpoint = log.checkpoint();
-      return sealRecoveryLedger({lineage, generation, ...checkpoint}, Buffer.from(ids.join("\n")), key);
+      return {
+        ...sealRecoveryLedger({lineage, generation, ...checkpoint}, Buffer.from(ids.join("\n")), key),
+        recordTags: recoveryRecordTags(ids, lineage, key),
+      };
     });
   } finally {
     log.close();

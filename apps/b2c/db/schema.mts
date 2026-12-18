@@ -18,7 +18,7 @@ export const orders = schema.table("orders", {
   state: text("state", { enum: ["pending", "paid", "refunded", "disputed"] }).notNull().default("pending"),
   createdAt: stamp("created_at").notNull().defaultNow(),
   paidAt: stamp("paid_at"),
-  paymentMode: text("payment_mode", { enum: ["synthetic", "sandbox"] }),
+  paymentMode: text("payment_mode", { enum: ["synthetic", "sandbox", "live"] }),
   checkoutLocale: text("checkout_locale", { enum: ["en", "ko"] }),
   purchaseDigest: text("purchase_digest"),
   purchaseExpiresAt: stamp("purchase_expires_at"),
@@ -30,7 +30,7 @@ export const orders = schema.table("orders", {
 }, (t) => [
   index("orders_payment_email").on(t.emailDigest),
   index("orders_payment_pending").on(t.createdAt).where(sql`${t.state} = 'pending'`),
-  check("orders_payment_mode", sql`${t.paymentMode} in ('synthetic', 'sandbox')`),
+  check("orders_payment_mode", sql`${t.paymentMode} in ('synthetic', 'sandbox','live')`),
   check("orders_checkout_locale", sql`${t.checkoutLocale} in ('en', 'ko')`),
   check("orders_purchase_digest", sql`${t.purchaseDigest} ~ '^[0-9a-f]{64}$'`),
   check("orders_email_digest", sql`${t.emailDigest} ~ '^[0-9a-f]{64}$'`),
@@ -244,13 +244,13 @@ export const funnelEvents = schema.table("funnel_events", {
   id: uuid("id").defaultRandom().primaryKey(),
   event: text("event", {enum: ["landing", "sample_view", "checkout_open", "solo_view", "invite_claim",
     "pair_submit", "agreement", "checkin"]}).notNull(),
-  mode: text("mode", {enum: ["synthetic", "sandbox"]}).notNull(),
+  mode: text("mode", {enum: ["synthetic", "sandbox", "live"]}).notNull(),
   dedupeKey: text("dedupe_key"),
   recordedAt: stamp("recorded_at").notNull().defaultNow(),
 }, (t) => [
   unique("funnel_event_dedupe").on(t.dedupeKey),
   index("funnel_event_cohort").on(t.mode, t.recordedAt, t.event),
   check("funnel_event_name", sql`${t.event} in ('landing','sample_view','checkout_open','solo_view','invite_claim','pair_submit','agreement','checkin')`),
-  check("funnel_event_mode", sql`${t.mode} in ('synthetic','sandbox')`),
+  check("funnel_event_mode", sql`${t.mode} in ('synthetic','sandbox','live')`),
   check("funnel_event_key", sql`${t.dedupeKey} ~ '^[a-f0-9]{64}$'`),
 ]);
