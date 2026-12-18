@@ -11,6 +11,114 @@ import {databaseTarget} from "../db/client.mts";
 import {createRuntime} from "../server/runtime.mts";
 import {hasSandboxAccess, sandboxAuthChallenge} from "../server/sandbox-access.mts";
 
+import {randomUUID} from "node:crypto";
+import {connectDatabase} from "../db/client.mts";
+import {createAppHandler} from "../server/http.mts";
+import {createRepository} from "../server/repository.mts";
+import {createPayments} from "../server/payments.mts";
+import {createPaymentHandler} from "../server/payment-http.mts";
+import {SyntheticPaymentProvider} from "../server/payment-provider.mts";
+import {runPaymentJobs} from "../server/payment-worker.mts";
+import {runPersonalCardJobs} from "../server/personal-card-worker.mts";
+import {createMailSink} from "../server/mail-delivery.mts";
+import {readSessionCookie} from "../server/session.mts";
+
+// Only installed behind the existing per-run Basic gate. No provider credentials.
+let recoveryHandler: ReturnType<typeof createAppHandler> | undefined;
+const requestPath = "/api/b2c/recovery/request";
+const claimPath = "/api/b2c/recovery/claim";
+const cardPath = "/api/b2c/me/card";
+const recoveryRoutes = new Set(["POST " + requestPath, "POST " + claimPath,
+  "GET " + cardPath, "GET /recover?lang=ko"]);
+
+async function verifyRecovery(origin: string) {
+  const {db, pool: isolated} = connectDatabase({B2C_DATABASE_URL: database.value});
+  let stage = "seed";
+  try {
+    const provider = new SyntheticPaymentProvider(randomUUID(), () => new Date());
+    const email = "buyer@example.invalid";
+    const payment = createPayments(db, provider, randomBytes(32).toString("hex"), origin);
+    const repo = createRepository(db);
+    const owner = randomBytes(32).toString("hex");
+    const order = await payment.createOrder(randomUUID(), owner, "ko");
+    const tx = await provider.getTransaction(order.transactionId!);
+    provider.emails.set("fixture", email);
+    Object.assign(tx, {customerId: "fixture", status: "completed", paidAt: new Date(), settlementEmail: email});
+    await payment.ingest({id: randomUUID(), type: "transaction.completed", occurredAt: new Date(), payment: tx});
+    const buyer = await payment.claim(order.id, owner);
+    if (buyer.status !== 200) throw new Error();
+    const digest = readSessionCookie(buyer.cookie);
+    if (!digest) throw new Error();
+    stage = "card";
+    const queued = await repo.access(digest, {type: "card_input", input: {
+      event: "meeting", request: "reschedule", concession: "later", waitHours: 2,
+      tone: "warm", locale: "ko", timeZone: "Asia/Seoul", stopContact: false,
+    }});
+    assert.equal(queued.status, 202);
+    await runPersonalCardJobs(db);
+    const original = await repo.access(digest, {type: "card"});
+    assert.equal(original.status, 200);
+    const messages: string[] = [];
+    const sink = await createMailSink({
+      B2C_PAYMENT_MODE: "sandbox", B2C_ORIGIN: origin, B2C_TEST_MAIL_TRANSPORT: "resend-recovery",
+      B2C_TEST_MAIL_FROM: "sender@example.invalid", B2C_TEST_INBOX: email, B2C_TEST_RESEND_KEY: "dummy",
+    }, false, async (url, init) => {
+      if (url !== "https://api.resend.com/emails" || init?.method !== "POST") throw new Error();
+      const body = JSON.parse(String(init.body));
+      if (body.to.length !== 1 || body.to[0] !== email) throw new Error();
+      if (body.subject === "[UNSTANDARD TEST] 접근 복구") messages.push(body.text);
+      return Response.json({id: randomUUID()});
+    });
+    recoveryHandler = createAppHandler(repo, origin, {payment: createPaymentHandler(payment, origin), checkoutPaused: true});
+    const call = (path: string, data?: object, cookie?: string, source = origin) =>
+      fetch(origin + path, {redirect: "error", signal: AbortSignal.timeout(6000),
+        method: data ? "POST" : "GET", body: data ? JSON.stringify(data) : undefined,
+        headers: {authorization: auth, ...(data ? {"content-type": "application/json", origin: source} : {}),
+          ...(cookie ? {cookie} : {})}});
+    stage = "gate";
+    assert.equal((await probe(origin, requestPath, false, "POST")).status, 401);
+    assert.equal((await call(requestPath, {email}, undefined, "https://example.invalid")).status, 403);
+    assert.equal((await call(cardPath)).status, 401);
+    stage = "request";
+    assert.equal((await call(requestPath, {email})).status, 202);
+    assert.equal((await call(requestPath, {email})).status, 202);
+    stage = "worker";
+    const work = await runPaymentJobs(db, payment, sink);
+    assert.equal(work.retryable + work.exhausted, 0);
+    assert.equal(messages.length, 1);
+    stage = "message";
+    const link = new URL(messages[0].trim().split("\n").at(-1)!);
+    if (link.origin !== origin || link.pathname + link.search !== "/recover?lang=ko" ||
+        !/^#token=[a-zA-Z0-9_-]{43}$/.test(link.hash)) throw new Error();
+    assert.equal((await call(link.pathname + link.search)).status, 200);
+    const payload = {token: link.hash.slice(7)};
+    stage = "consume";
+    const first = await call(claimPath, payload);
+    assert.equal(first.status, 200);
+    assert.ok((await first.json()).roomId === buyer.roomId);
+    const cookie = first.headers.get("set-cookie");
+    if (!cookie || !cookie.includes("Secure") || !cookie.includes("HttpOnly")) throw new Error();
+    stage = "access";
+    const card = await call(cardPath, undefined, cookie.split(";")[0]);
+    assert.equal(card.status, 200);
+    assert.deepEqual(await card.json(), JSON.parse(JSON.stringify(original.body)));
+    stage = "replay";
+    const replay = await call(claimPath, payload);
+    assert.equal(replay.status, 404);
+    assert.ok(!replay.headers.has("set-cookie"));
+    assert.equal((await call(cardPath)).status, 401);
+    console.info(JSON.stringify({revision, transport: "in-memory-resend-mock", externalDelivery: false,
+      requests: 2, recoveryMessages: 1, wrongOrigin: 403, claim: 200, sameCard: true, replay: 404, anonymous: 401}));
+  } catch (error) {
+    // Assertion diffs, request bodies and provider exceptions can contain bearer material.
+    const status = error instanceof assert.AssertionError && typeof error.actual === "number" ? error.actual : undefined;
+    throw new Error("recovery_fixture_failed:" + stage + ":" + (status ?? "redacted"));
+  } finally {
+    recoveryHandler = undefined;
+    await isolated.end();
+  }
+}
+
 const database = databaseTarget();
 const revision = process.env.GITHUB_SHA ?? "";
 const pinggy = process.env.B2C_PINGGY_FREE === "1";
@@ -35,6 +143,10 @@ const {pool, handler} = createRuntime({
 const server = createServer((req, res) => {
   if (!hasSandboxAccess(secret, req.headers.authorization)) {
     res.writeHead(401, {"WWW-Authenticate": sandboxAuthChallenge, "X-B2C-Fixture": fixtureId, "Cache-Control": "no-store"}).end();
+    return;
+  }
+  if (recoveryHandler && recoveryRoutes.has(req.method + " " + req.url)) {
+    void recoveryHandler(req, res);
     return;
   }
   if (req.method !== "GET") {
@@ -194,6 +306,7 @@ try {
   assert.equal(readyResponse.status, 204);
   assert.equal(readyResponse.headers.get("x-b2c-revision"), revision);
   await verifyIngress(origin);
+  if (clientPath) await verifyRecovery(origin);
   passed = true;
 } finally {
   try {
