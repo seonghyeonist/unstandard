@@ -21,7 +21,7 @@ import {runPaymentJobs} from "../server/payment-worker.mts";
 import {runPersonalCardJobs} from "../server/personal-card-worker.mts";
 import {createMailSink} from "../server/mail-delivery.mts";
 import {mailbox} from "../server/support.mts";
-import {oneRecoveryMail, privateMailOrigin} from "./private-recovery-mail.mts";
+import {oneRecoveryMail, openRecoveryLedger, privateMailOrigin} from "./private-recovery-mail.mts";
 import {readSessionCookie} from "../server/session.mts";
 
 // Only installed behind the per-run Basic gate. Neither route receives provider credentials.
@@ -88,7 +88,7 @@ async function verifyRecovery(origin: string) {
       else throw new Error();
       return Response.json({id: randomUUID()});
     });
-    const onceOnly = privateMail ? oneRecoveryMail(email, adapter) : undefined;
+    const onceOnly = privateMail ? oneRecoveryMail(email, adapter, reservePrivateMail!) : undefined;
     const sink = onceOnly?.sink ?? adapter;
     recoveryHandler = createAppHandler(repo, origin, {payment: createPaymentHandler(payment, origin), checkoutPaused: true});
     const call = (path: string, data?: object, cookie?: string, source = origin) =>
@@ -181,11 +181,15 @@ if (privateMail && (process.env.CI || process.env.GITHUB_ACTIONS || process.stdi
     process.env.B2C_TEST_INBOX !== privateInbox || process.env.B2C_TEST_MAIL_FROM !== privateSender ||
     process.env.B2C_PRIVATE_RECOVERY_CONFIRM !== "single-recovery-email-to-approved-inbox" ||
     process.env.B2C_PAYMENT_MODE !== "sandbox" ||
+    process.env.B2C_PRIVATE_MAIL_LEDGER_CONFIRM !== "same-private-durable-run-ledger" ||
     Object.keys(process.env).some(key => key.startsWith("B2C_LIVE_") || key.startsWith("B2C_POLAR_")) ||
     !Number.isInteger(privatePort) || privatePort < 1024 || privatePort > 65535)) {
   throw new Error("private_recovery_mail_preflight_failed");
 }
 const configuredOrigin = privateMail ? privateMailOrigin(process.env.B2C_ORIGIN ?? "") : undefined;
+const reservePrivateMail = privateMail ? await openRecoveryLedger(process.env.B2C_PRIVATE_MAIL_LEDGER ?? "", {
+  runId: process.env.B2C_PRIVATE_MAIL_RUN_ID ?? "", origin: configuredOrigin!, inbox: privateInbox!, sender: privateSender!, revision,
+}) : undefined;
 if (!database.local || process.env.B2C_DB_FIXTURES !== "disposable-loopback" ||
     [Boolean(clientPath), pinggy, localhostRun].filter(Boolean).length !== (privateMail ? 0 : 1) || !/^[0-9a-f]{40}$/.test(revision)) {
   throw new Error("Protected HTTPS verification requires an isolated PostgreSQL fixture and a pinned revision");
