@@ -7,7 +7,7 @@ import { createWriteAdmission } from "../server/write-admission.mts";
 import { allowWrites, Blocked, summarize } from "./sandbox-helpers.mts";
 
 import { spawn } from "node:child_process";
-import { watchPayments } from "../server/payment-scheduler.mts";
+import { watchPayments, WorkerConfigurationBlocked } from "../server/payment-scheduler.mts";
 
 // Keep single-run exit codes for cron. A supervised process can instead use --watch.
 if (process.argv[2] === "--watch") {
@@ -19,7 +19,12 @@ if (process.argv[2] === "--watch") {
     });
     child.once("error", () => resolve(1));
     child.once("close", code => resolve(code ?? 1));
-  }), stop.signal);
+  }), stop.signal).catch(error => {
+    // The scheduler already emitted the redacted alert. Preserve EX_CONFIG for
+    // the external supervisor instead of turning it into a retryable exit 1.
+    if (!(error instanceof WorkerConfigurationBlocked)) throw error;
+    process.exitCode = 78;
+  });
 } else await runOnce();
 
 async function runOnce() {
