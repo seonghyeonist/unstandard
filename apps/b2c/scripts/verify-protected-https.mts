@@ -6,6 +6,7 @@ import {mkdtempSync, rmSync, writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {createServer} from "node:http";
+import {createInterface} from "node:readline";
 import {setTimeout as delay} from "node:timers/promises";
 import {connectDatabase, databaseTarget} from "../db/client.mts";
 import {createRuntime} from "../server/runtime.mts";
@@ -19,9 +20,11 @@ import {SyntheticPaymentProvider} from "../server/payment-provider.mts";
 import {runPaymentJobs} from "../server/payment-worker.mts";
 import {runPersonalCardJobs} from "../server/personal-card-worker.mts";
 import {createMailSink} from "../server/mail-delivery.mts";
+import {mailbox} from "../server/support.mts";
+import {oneRecoveryMail, privateMailOrigin} from "./private-recovery-mail.mts";
 import {readSessionCookie} from "../server/session.mts";
 
-// Only installed behind the existing per-run Basic gate. No provider credentials.
+// Only installed behind the per-run Basic gate. Neither route receives provider credentials.
 let recoveryHandler: ReturnType<typeof createAppHandler> | undefined;
 const requestPath = "/api/b2c/recovery/request";
 const claimPath = "/api/b2c/recovery/claim";
@@ -29,12 +32,24 @@ const cardPath = "/api/b2c/me/card";
 const recoveryRoutes = new Set(["POST " + requestPath, "POST " + claimPath,
   "GET " + cardPath, "GET /recover?lang=ko"]);
 
+async function readPrivateReceipt() {
+  const reader = createInterface({input: process.stdin, terminal: false, crlfDelay: Infinity});
+  try {
+    const [line] = await once(reader, "line", {signal: AbortSignal.timeout(8 * 60_000)}) as [string];
+    if (line.length > 512) throw new Error("private_recovery_mail_invalid_receipt");
+    return line.trim();
+  } finally {
+    reader.close();
+    process.stdin.destroy();
+  }
+}
+
 async function verifyRecovery(origin: string) {
   const {db, pool: isolated} = connectDatabase({B2C_DATABASE_URL: database.value});
   let stage = "seed";
   try {
     const provider = new SyntheticPaymentProvider(randomUUID(), () => new Date());
-    const email = "buyer@example.invalid";
+    const email = privateInbox ?? "buyer@example.invalid";
     let advanceMs = 0;
     const payment = createPayments(db, provider, randomBytes(32).toString("hex"), origin,
       () => new Date(Date.now() + advanceMs));
@@ -59,16 +74,22 @@ async function verifyRecovery(origin: string) {
     const original = await repo.access(digest, {type: "card"});
     assert.equal(original.status, 200);
     const messages: string[] = [];
-    const sink = await createMailSink({
+    let mockPurchases = 0;
+    const adapter = await createMailSink({
       B2C_PAYMENT_MODE: "sandbox", B2C_ORIGIN: origin, B2C_TEST_MAIL_TRANSPORT: "resend-recovery",
-      B2C_TEST_MAIL_FROM: "sender@example.invalid", B2C_TEST_INBOX: email, B2C_TEST_RESEND_KEY: "dummy",
-    }, false, async (url, init) => {
+      B2C_TEST_MAIL_FROM: privateMail ? privateSender : "sender@example.invalid", B2C_TEST_INBOX: email,
+      B2C_TEST_RESEND_KEY: privateMail ? process.env.B2C_TEST_RESEND_KEY : "dummy",
+    }, false, privateMail ? fetch : async (url, init) => {
       if (url !== "https://api.resend.com/emails" || init?.method !== "POST") throw new Error();
       const body = JSON.parse(String(init.body));
       if (body.to.length !== 1 || body.to[0] !== email) throw new Error();
       if (body.subject === "[UNSTANDARD TEST] 접근 복구") messages.push(body.text);
+      else if (body.subject === "[UNSTANDARD TEST] 구매 확인") mockPurchases++;
+      else throw new Error();
       return Response.json({id: randomUUID()});
     });
+    const onceOnly = privateMail ? oneRecoveryMail(email, adapter) : undefined;
+    const sink = onceOnly?.sink ?? adapter;
     recoveryHandler = createAppHandler(repo, origin, {payment: createPaymentHandler(payment, origin), checkoutPaused: true});
     const call = (path: string, data?: object, cookie?: string, source = origin) =>
       fetch(origin + path, {redirect: "error", signal: AbortSignal.timeout(6000),
@@ -85,10 +106,15 @@ async function verifyRecovery(origin: string) {
     stage = "worker";
     const work = await runPaymentJobs(db, payment, sink);
     assert.equal(work.retryable + work.exhausted, 0);
-    assert.equal(messages.length, 1);
+    if (onceOnly) assert.deepEqual(onceOnly.counts(), {attempts: 1, accepted: 1});
+    else {
+      assert.equal(messages.length, 1);
+      assert.equal(mockPurchases, 1);
+    }
     stage = "message";
-    const link = new URL(messages[0].trim().split("\n").at(-1)!);
-    if (link.origin !== origin || link.pathname + link.search !== "/recover?lang=ko" ||
+    if (privateMail) console.info(JSON.stringify({revision, resendAccepted: 1, waitingForPrivateInboxReceipt: true}));
+    const link = new URL(privateMail ? await readPrivateReceipt() : messages[0].trim().split("\n").at(-1)!);
+    if (link.username || link.password || link.origin !== origin || link.pathname + link.search !== "/recover?lang=ko" ||
         !/^#token=[a-zA-Z0-9_-]{43}$/.test(link.hash)) throw new Error();
     assert.equal((await call(link.pathname + link.search)).status, 200);
     const payload = {token: link.hash.slice(7)};
@@ -110,6 +136,12 @@ async function verifyRecovery(origin: string) {
     assert.equal(replay.status, 404);
     assert.ok(!replay.headers.has("set-cookie"));
     assert.equal((await call(cardPath)).status, 401);
+    if (privateMail) {
+      console.info(JSON.stringify({revision, transport: "resend", resendAccepted: 1,
+        privateReceiptClaimVerified: true, simultaneousClaims: [200, 404], replay: 404, sameCard: true,
+        expiry: "separate-mock-fixture"}));
+      return;
+    }
     stage = "expiry";
     assert.equal((await call(requestPath, {email})).status, 202);
     await runPaymentJobs(db, payment, sink);
@@ -138,8 +170,24 @@ const revision = process.env.GITHUB_SHA ?? "";
 const pinggy = process.env.B2C_PINGGY_FREE === "1";
 const localhostRun = process.env.B2C_LOCALHOST_RUN === "1";
 const clientPath = process.env.B2C_CLOUDFLARED;
+const privateMail = process.argv.length === 3 && process.argv[2] === "--private-resend-recovery";
+const privateInbox = privateMail ? mailbox(process.env.B2C_TEST_INBOX) : undefined;
+const privateSender = privateMail ? mailbox(process.env.B2C_TEST_MAIL_FROM) : undefined;
+const privatePort = Number(process.env.B2C_PRIVATE_RECOVERY_PORT ?? "0");
+if (!privateMail && process.env.B2C_TEST_RESEND_KEY) throw new Error("real_mail_key_forbidden_in_mock_fixture");
+if (process.argv.length !== (privateMail ? 3 : 2)) throw new Error("invalid_recovery_fixture_arguments");
+if (privateMail && (process.env.CI || process.env.GITHUB_ACTIONS || process.stdin.isTTY ||
+    !privateInbox || !privateSender || !process.env.B2C_TEST_RESEND_KEY ||
+    process.env.B2C_TEST_INBOX !== privateInbox || process.env.B2C_TEST_MAIL_FROM !== privateSender ||
+    process.env.B2C_PRIVATE_RECOVERY_CONFIRM !== "single-recovery-email-to-approved-inbox" ||
+    process.env.B2C_PAYMENT_MODE !== "sandbox" ||
+    Object.keys(process.env).some(key => key.startsWith("B2C_LIVE_") || key.startsWith("B2C_POLAR_")) ||
+    !Number.isInteger(privatePort) || privatePort < 1024 || privatePort > 65535)) {
+  throw new Error("private_recovery_mail_preflight_failed");
+}
+const configuredOrigin = privateMail ? privateMailOrigin(process.env.B2C_ORIGIN ?? "") : undefined;
 if (!database.local || process.env.B2C_DB_FIXTURES !== "disposable-loopback" ||
-    [Boolean(clientPath), pinggy, localhostRun].filter(Boolean).length !== 1 || !/^[0-9a-f]{40}$/.test(revision)) {
+    [Boolean(clientPath), pinggy, localhostRun].filter(Boolean).length !== (privateMail ? 0 : 1) || !/^[0-9a-f]{40}$/.test(revision)) {
   throw new Error("Protected HTTPS verification requires an isolated PostgreSQL fixture and a pinned revision");
 }
 const issuedUrl = localhostRun ? /https:\/\/[a-z0-9-]+\.lhr\.life(?=[\s"]|$)/i :
@@ -266,34 +314,39 @@ let externalOrigin: string | undefined;
 let passed = false;
 try {
   await pool.query("select 1 from b2c.funnel_events limit 0");
-  server.listen(0, "127.0.0.1");
+  if (privateMail && (await pool.query("select 1 from b2c.orders limit 1")).rowCount !== 0) {
+    throw new Error("private_recovery_mail_requires_empty_fixture");
+  }
+  server.listen(privateMail ? privatePort : 0, "127.0.0.1");
   await once(server, "listening");
   const address = server.address();
   assert.ok(address && typeof address === "object");
   const localOrigin = "http://127.0.0.1:" + address.port;
   await verifyIngress(localOrigin);
   console.info(JSON.stringify({revision, ingress: "loopback", protectedPages: pages.length, writesBlocked: true}));
-  const stdio = ["ignore", "pipe", "pipe"] as const;
-  if (localhostRun || pinggy) {
-    keyDirectory = mkdtempSync(join(tmpdir(), "b2c-ssh-host-"));
-    const host = localhostRun ? "localhost.run" : "free.pinggy.io";
-    const port = localhostRun ? "22" : "443";
-    const knownHost = localhostRun
-      ? pinnedSshHostKey(keyDirectory, host, port, "ed25519", "SHA256:pG6qrBxubYfWa1Zadu/V0NUgjEDiBds/7e2xzte/QNM")
-      : pinnedSshHostKey(keyDirectory, host, port, "rsa", "SHA256:nFd5rfJMGuZXvfeRzJ/BtT3TfksAxTWMajcrHRcI7AM");
-    const destination = localhostRun ? ["nokey@" + host, "--", "--output", "json"] : ["http@" + host, "x:https"];
-    tunnel = spawn("ssh", ["-v", "-F", "/dev/null", "-T", "-p", port, "-o", "BatchMode=yes",
-      "-o", "PreferredAuthentications=none", "-o", "ForwardAgent=no", "-o", "ConnectTimeout=10",
-      "-o", "StrictHostKeyChecking=yes", "-o", "GlobalKnownHostsFile=/dev/null",
-      "-o", "UserKnownHostsFile=" + knownHost, "-o", "ExitOnForwardFailure=yes",
-      "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2",
-      "-R", (localhostRun ? "80" : "0") + ":127.0.0.1:" + address.port, ...destination], {stdio: [...stdio]});
-  } else {
-    tunnel = spawn(clientPath!, ["tunnel", "--no-autoupdate", "--protocol", "http2",
-      "--url", localOrigin], {stdio: [...stdio]});
+  if (!privateMail) {
+    const stdio = ["ignore", "pipe", "pipe"] as const;
+    if (localhostRun || pinggy) {
+      keyDirectory = mkdtempSync(join(tmpdir(), "b2c-ssh-host-"));
+      const host = localhostRun ? "localhost.run" : "free.pinggy.io";
+      const port = localhostRun ? "22" : "443";
+      const knownHost = localhostRun
+        ? pinnedSshHostKey(keyDirectory, host, port, "ed25519", "SHA256:pG6qrBxubYfWa1Zadu/V0NUgjEDiBds/7e2xzte/QNM")
+        : pinnedSshHostKey(keyDirectory, host, port, "rsa", "SHA256:nFd5rfJMGuZXvfeRzJ/BtT3TfksAxTWMajcrHRcI7AM");
+      const destination = localhostRun ? ["nokey@" + host, "--", "--output", "json"] : ["http@" + host, "x:https"];
+      tunnel = spawn("ssh", ["-v", "-F", "/dev/null", "-T", "-p", port, "-o", "BatchMode=yes",
+        "-o", "PreferredAuthentications=none", "-o", "ForwardAgent=no", "-o", "ConnectTimeout=10",
+        "-o", "StrictHostKeyChecking=yes", "-o", "GlobalKnownHostsFile=/dev/null",
+        "-o", "UserKnownHostsFile=" + knownHost, "-o", "ExitOnForwardFailure=yes",
+        "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2",
+        "-R", (localhostRun ? "80" : "0") + ":127.0.0.1:" + address.port, ...destination], {stdio: [...stdio]});
+    } else {
+      tunnel = spawn(clientPath!, ["tunnel", "--no-autoupdate", "--protocol", "http2",
+        "--url", localOrigin], {stdio: [...stdio]});
+    }
   }
-  const origin = await tunnelOrigin(tunnel);
-  externalOrigin = origin;
+  const origin = configuredOrigin ?? await tunnelOrigin(tunnel!);
+  if (!privateMail) externalOrigin = origin;
   console.info(JSON.stringify({revision, issuedHost: new URL(origin).hostname}));
   let ready = false;
   let lastStatus: number | undefined;
@@ -320,7 +373,7 @@ try {
   assert.equal(readyResponse.status, 204);
   assert.equal(readyResponse.headers.get("x-b2c-revision"), revision);
   await verifyIngress(origin);
-  if (clientPath) await verifyRecovery(origin);
+  if (clientPath || privateMail) await verifyRecovery(origin);
   passed = true;
 } finally {
   try {
@@ -335,6 +388,7 @@ try {
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
     await pool.end();
+    if (privateMail) console.info(JSON.stringify({revision, privateLoopbackClosed: true, providerTeardownRequired: true}));
     if (externalOrigin) {
       let retiredStatus: number | undefined;
       for (let n = 0; n < 6 && !retiredStatus; n++) {
