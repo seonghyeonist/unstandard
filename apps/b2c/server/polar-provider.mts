@@ -203,7 +203,7 @@ class PolarProvider<M extends "live" | "sandbox"> implements PaymentProvider {
 }
 
 export class PolarSandboxProvider extends PolarProvider<"sandbox"> {
-  constructor(settings: Settings) { super(settings, "sandbox", true); }
+  constructor(settings: Settings, checkoutEnabled = true) { super(settings, "sandbox", checkoutEnabled); }
 }
 
 export class PolarLiveProvider extends PolarProvider<"live"> {
