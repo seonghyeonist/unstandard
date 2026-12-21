@@ -36,9 +36,10 @@ trap cleanup EXIT
 build() {
   local sha=$1
   mkdir "$root/$sha"
-  git archive "$sha:apps/b2c" | tar -x -C "$root/$sha"
+  git -C ../.. archive "$sha:apps/b2c" | tar -x -C "$root/$sha" || return 1
+  [[ -s "$root/$sha/Dockerfile" && -s "$root/$sha/scripts/migrate.mts" ]] || return 1
   docker build --quiet --iidfile "$root/$sha.id" \
-    --label "org.opencontainers.image.revision=$sha" "$root/$sha" >/dev/null
+    --label "org.opencontainers.image.revision=$sha" "$root/$sha" >/dev/null || return 1
   cat "$root/$sha.id"
 }
 candidate=$(build "$GITHUB_SHA")
