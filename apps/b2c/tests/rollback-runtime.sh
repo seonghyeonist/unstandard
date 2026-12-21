@@ -36,7 +36,9 @@ trap cleanup EXIT
 build() {
   local sha=$1
   mkdir "$root/$sha"
-  git -C ../.. archive "$sha:apps/b2c" | tar -x -C "$root/$sha" || return 1
+  # Keep the enclosing workspace and export private. Only tracked build inputs
+  # need checkout permissions so the image can start as its unprivileged user.
+  git -C ../.. archive "$sha:apps/b2c" | (umask 022; tar -x -C "$root/$sha") || return 1
   [[ -s "$root/$sha/Dockerfile" && -s "$root/$sha/scripts/migrate.mts" ]] || return 1
   docker build --quiet --iidfile "$root/$sha.id" \
     --label "org.opencontainers.image.revision=$sha" "$root/$sha" >/dev/null || return 1
@@ -60,7 +62,6 @@ for i in {1..40}; do
 done
 docker exec "$database" pg_isready -q -h 127.0.0.1 -U b2c_runner -d unstandard_b2c
 shared=(--pull=never --network "container:$database" -e B2C_DATABASE_URL=postgresql://b2c_runner:local-fixture-only@127.0.0.1/unstandard_b2c)
-chmod 644 "$root/$GITHUB_SHA/scripts/migrate.mts"
 docker run --rm "${shared[@]}" -e B2C_MIGRATE_CONFIRM=local-b2c \
   -v "$root/$GITHUB_SHA/scripts/migrate.mts:/app/scripts/migrate.mts:ro" "$candidate" node scripts/migrate.mts
 shared+=(-e B2C_AI_ENABLED=false -e B2C_ORIGIN=https://rollback.example.test -e B2C_PAYMENT_MODE=sandbox
@@ -100,7 +101,7 @@ ticks() {
   for i in $(seq 1 "$2"); do
     [[ $(docker inspect --format '{{.State.Running}}' "$worker") == true ]]
     docker logs --timestamps "$worker" >"$root/ticks" 2>"$root/errors"
-    [[ ! -s "$root/errors" ]]
+    [[ ! -s "$root/errors" ]] || { echo "worker emitted diagnostics" >&2; return 1; }
     if [[ $(grep -c '"status":"PASS"' "$root/ticks") -ge $1 ]]; then
       printf 'worker %s healthy UTC ticks\n' "$worker"
       awk '/"status":"PASS"/ {print $1}' "$root/ticks"
