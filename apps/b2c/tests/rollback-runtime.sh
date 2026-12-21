@@ -4,8 +4,9 @@ set -euo pipefail
 umask 077
 [[ ${GITHUB_ACTIONS:-} == true && ${GITHUB_REPOSITORY:-} == seonghyeonist/unstandard ]]
 [[ $GITHUB_SHA == "$(git rev-parse HEAD)" && $GITHUB_RUN_ID =~ ^[0-9]+$ ]]
-previous=$(git rev-parse HEAD^)
-git diff --exit-code --quiet "$previous" "$GITHUB_SHA" -- db/migrations db/schema.mts
+[[ $# == 1 ]] || { echo 'a reviewed predecessor commit is required' >&2; exit 1; }
+previous=$1
+bash ops/verify-rollback-revisions.sh "$GITHUB_SHA" "$previous"
 root=$(mktemp -d)
 prefix=b2c-pair-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT
 network=

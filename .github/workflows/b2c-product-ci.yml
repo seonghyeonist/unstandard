@@ -34,7 +34,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: 2
       - uses: actions/setup-node@v4
         with:
           node-version: 24.x
@@ -90,7 +89,15 @@ jobs:
       - name: Switch real product images against one disposable PG17
         if: github.ref == 'refs/heads/pivot/p7-p9-recovery' && contains(github.event.head_commit.message, '[b2c-rollback]')
         timeout-minutes: 7
-        run: bash tests/rollback-runtime.sh
+        run: |
+          # This fixed source is already covered by the product CI, unlike HEAD^
+          # which can merely be a documentation/rehearsal change.
+          predecessor=ca9ce5d1000b1bebb6a623afe999f98ac581703d
+          # Fetch ancestry only for the opt-in rehearsal, pinned to its own SHA.
+          if [[ "$(git rev-parse --is-shallow-repository)" == true ]]; then
+            git fetch --no-tags --unshallow origin "$GITHUB_SHA"
+          fi
+          bash tests/rollback-runtime.sh "$predecessor"
       - name: Start and remove the isolated Compose rehearsal
         run: |
           compose=(docker compose -p "b2c-rehearsal-${GITHUB_RUN_ID}" -f ops/compose.rehearsal.yml)
