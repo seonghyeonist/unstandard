@@ -8,3 +8,7 @@ This probe performs no network requests and must not receive real secrets. Run o
 4. Record control-plane evidence for both distinct executed sessions, A termination before B start, same volume identity, dummy removal, and final resource retirement. The script alone cannot authenticate caller-supplied IDs or prove durable persistence on host loss, nor does it attest real key scope, protected HTTPS, Gmail delivery, or the production provider's removal of all secret copies.
 
 Do not run the real acceptance flow until private bootstrap, appropriate persistent storage, and independent retirement are verified with the actual provider. No dummy excerpts, secret environment dumps, or real credentials should appear in evidence.
+
+For the optional real-send fixture, use a private pipe kept open until receipt; pass one newline-terminated link and never log the line. An ended, over-length, or cancelled pipe fails the rehearsal, not the provider delivery. Do not send again to recover from a failed receipt read.
+
+A Render Sandbox compute timeout does not retire its shared filesystem or brokered credentials. Omit that topology unless both storage and credential retirement are independently demonstrated. If using Resend's onboarding sender, first confirm the approved recipient is the Resend account's own email; otherwise use an already-verified sender covering that inbox. Do not swap in a test sink and claim Gmail delivery.

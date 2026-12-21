@@ -6,7 +6,7 @@ import {mkdtempSync, rmSync, writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {createServer} from "node:http";
-import {createInterface} from "node:readline";
+import {readPrivateReceipt} from "./private-recovery-receipt.mts";
 import {setTimeout as delay} from "node:timers/promises";
 import {connectDatabase, databaseTarget} from "../db/client.mts";
 import {createRuntime} from "../server/runtime.mts";
@@ -31,18 +31,6 @@ const claimPath = "/api/b2c/recovery/claim";
 const cardPath = "/api/b2c/me/card";
 const recoveryRoutes = new Set(["POST " + requestPath, "POST " + claimPath,
   "GET " + cardPath, "GET /recover?lang=ko"]);
-
-async function readPrivateReceipt() {
-  const reader = createInterface({input: process.stdin, terminal: false, crlfDelay: Infinity});
-  try {
-    const [line] = await once(reader, "line", {signal: AbortSignal.timeout(8 * 60_000)}) as [string];
-    if (line.length > 512) throw new Error("private_recovery_mail_invalid_receipt");
-    return line.trim();
-  } finally {
-    reader.close();
-    process.stdin.destroy();
-  }
-}
 
 async function verifyRecovery(origin: string) {
   const {db, pool: isolated} = connectDatabase({B2C_DATABASE_URL: database.value});
@@ -113,7 +101,7 @@ async function verifyRecovery(origin: string) {
     }
     stage = "message";
     if (privateMail) console.info(JSON.stringify({revision, resendAccepted: 1, waitingForPrivateInboxReceipt: true}));
-    const link = new URL(privateMail ? await readPrivateReceipt() : messages[0].trim().split("\n").at(-1)!);
+    const link = new URL(privateMail ? await readPrivateReceipt(process.stdin) : messages[0].trim().split("\n").at(-1)!);
     if (link.username || link.password || link.origin !== origin || link.pathname + link.search !== "/recover?lang=ko" ||
         !/^#token=[a-zA-Z0-9_-]{43}$/.test(link.hash)) throw new Error();
     assert.equal((await call(link.pathname + link.search)).status, 200);

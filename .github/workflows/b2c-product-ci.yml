@@ -84,6 +84,34 @@ jobs:
           curl --silent --user "b2c:$SMOKE_KEY" "$origin/api/b2c/me/card" | jq -e '.error == "unauthenticated"'
           curl --silent --request POST "$origin/api/b2c/webhooks/polar" | jq -e '.error == "invalid_signature"'
           node scripts/verify-release-tls.mts "$origin"
+      - name: Verify private rollback archive with a disposable image pair
+        run: |
+          bash tests/rollback-image-pair.test.sh
+          root="$(mktemp -d)"
+          candidate_id=
+          predecessor_id=
+          cleanup() {
+            if [[ -n "$candidate_id" ]]; then docker image rm "$candidate_id" >/dev/null 2>&1 || true; fi
+            if [[ -n "$predecessor_id" ]]; then docker image rm "$predecessor_id" >/dev/null 2>&1 || true; fi
+            rm -rf -- "$root"
+          }
+          trap cleanup EXIT
+          candidate_sha="$(printf '%040d' 1)"
+          predecessor_sha="$(printf '%040d' 2)"
+          printf 'fixture %s\n' "$GITHUB_RUN_ID" > "$root/fixture"
+          printf 'FROM scratch\nCOPY fixture /fixture\n' > "$root/Dockerfile"
+          candidate_tag="b2c-rollback-fixture:${GITHUB_RUN_ID}-candidate"
+          predecessor_tag="b2c-rollback-fixture:${GITHUB_RUN_ID}-predecessor"
+          docker build --quiet --label "org.opencontainers.image.revision=$candidate_sha" --tag "$candidate_tag" "$root"
+          candidate_id="$(docker image inspect --format '{{.Id}}' "$candidate_tag")"
+          docker build --quiet --label "org.opencontainers.image.revision=$predecessor_sha" --tag "$predecessor_tag" "$root"
+          predecessor_id="$(docker image inspect --format '{{.Id}}' "$predecessor_tag")"
+          export B2C_ROLLBACK_ISOLATION_CONFIRM=synthetic-rehearsal
+          args=("$root/bundle" "$GITHUB_RUN_ID" "$candidate_sha" "$candidate_id" "$predecessor_sha" "$predecessor_id")
+          bash ops/rollback-image-pair.sh export "${args[@]}" - > "$root/export"
+          digest="$(sed -n 's/^archive_sha256=//p' "$root/export")"
+          docker image rm "$candidate_tag" "$predecessor_tag"
+          bash ops/rollback-image-pair.sh verify-load "${args[@]}" "$digest"
       - name: Start and remove the isolated Compose rehearsal
         run: |
           compose=(docker compose -p "b2c-rehearsal-${GITHUB_RUN_ID}" -f ops/compose.rehearsal.yml)
