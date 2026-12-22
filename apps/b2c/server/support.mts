@@ -20,6 +20,6 @@ export function renderHelp(ko: boolean, address?: string) {
 <h2>${t("Contact support", "고객 지원")}</h2>
 <p>${contact ?? t("Support is unavailable in this environment. Purchases should remain disabled.", "이 환경에서는 지원 창구가 열리지 않았어요. 구매를 진행하지 마세요.")}</p>
 <ul><li>${link(t("Report missing access", "접근 오류 문의"))}</li><li>${link(t("Request a refund", "환불 요청"))}</li><li>${link(t("Request data deletion", "개인정보 삭제 요청"))}</li></ul>
-<p>${t("Send the request from your purchase address. Never include card details, passwords, private answers or access links. Sending a request does not automatically issue a refund or delete data.", "구매 이메일에서 요청을 보내 주세요. 카드 정보, 비밀번호, 개인 답변이나 접근 링크는 보내지 마세요. 문의만으로 환불이나 삭제가 자동 처리되지는 않아요.")}</p>
+<p>${t("For purchase issues, write from your checkout email. Invited guests can ask about their own data without using the buyer’s email. Never include card details, passwords, private answers or access links. Sending a request does not automatically issue a refund or delete data.", "결제 관련 문의는 구매 이메일에서 보내 주세요. 초대받은 분은 구매자 이메일 없이도 본인의 개인정보에 관해 문의할 수 있어요. 카드 정보, 비밀번호, 개인 답변이나 접근 링크는 보내지 마세요. 문의만으로 환불이나 삭제가 자동 처리되지는 않아요.")}</p>
 </main></html>`;
 }
