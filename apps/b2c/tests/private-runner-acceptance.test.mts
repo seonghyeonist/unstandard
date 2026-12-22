@@ -23,8 +23,11 @@ test("private runner probe rejects missing inputs, reused session IDs and residu
     await assert.rejects(invoke("seed", {...seed, B2C_PROBE_DUMMY_SECRET: undefined}));
     const {stdout} = await invoke("seed", seed);
     assert.ok(!stdout.includes(dummy));
-    const marker = JSON.parse(stdout).marker;
-    const verify = {B2C_PROBE_PROVIDER_SESSION_ID: "provider-next-id", B2C_PROBE_EXPECT_MARKER: marker};
+    const {marker, sessionHash} = JSON.parse(stdout);
+    const verify = {B2C_PROBE_PROVIDER_SESSION_ID: "provider-next-id", B2C_PROBE_EXPECT_MARKER: marker,
+      B2C_PROBE_EXPECT_SEED_SHA256: sessionHash};
+    await assert.rejects(invoke("verify", {...verify, B2C_PROBE_EXPECT_SEED_SHA256: undefined}));
+    await assert.rejects(invoke("verify", {...verify, B2C_PROBE_EXPECT_SEED_SHA256: "b".repeat(64)}));
     await assert.rejects(invoke("verify", {...verify, B2C_PROBE_PROVIDER_SESSION_ID: seed.B2C_PROBE_PROVIDER_SESSION_ID}));
     await assert.rejects(invoke("verify", {...verify, B2C_PROBE_DUMMY_SECRET: ""}));
     await assert.rejects(invoke("verify", {...verify, B2C_PROBE_EXPECT_MARKER: "wrong"}));

@@ -39,10 +39,13 @@ async function main() {
       try {
         const fileStat = await fd.stat();
         if (!fileStat.isFile() || fileStat.uid !== st.uid || (fileStat.mode & 0o077) !== 0 ||
-            fileStat.size < 100 || fileStat.size > 512) throw new Error("invalid_probe_marker");
+            fileStat.nlink !== 1 || fileStat.size < 100 || fileStat.size > 512) throw new Error("invalid_probe_marker");
         const data = JSON.parse(await fd.readFile("utf8"));
         if (data.version !== 1 || data.runId !== runId || typeof data.marker !== "string" ||
             data.marker !== process.env.B2C_PROBE_EXPECT_MARKER ||
+            !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(data.marker) ||
+            typeof data.seedSessionHash !== "string" ||
+            data.seedSessionHash !== process.env.B2C_PROBE_EXPECT_SEED_SHA256 ||
             !/^[a-f0-9]{64}$/.test(data.seedSessionHash) || data.seedSessionHash === idDigest)
           throw new Error("probe_session_or_marker_mismatch");
         console.info(JSON.stringify({phase: mode, marker: data.marker, sessionHash: idDigest,

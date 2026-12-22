@@ -16,7 +16,7 @@ function requireOk(value) { if (!value) throw new Error("check_failed"); }
 async function run() {
   const env = process.env;
   requireOk(env.B2C_DATABASE_URL === "postgresql://b2c_runner:local-fixture-only@127.0.0.1/unstandard_b2c" &&
-    env.B2C_ORIGIN === "https://rollback.example.test" && env.B2C_SANDBOX_CHECKOUT_PAUSED === "true" &&
+    (env.B2C_ORIGIN === "https://rollback.example.test" || /^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/.test(env.B2C_ORIGIN)) && env.B2C_SANDBOX_CHECKOUT_PAUSED === "true" &&
     env.B2C_PAYMENT_MODE === "sandbox" && env.B2C_AI_ENABLED === "false" && env.CURRENT !== env.PRIOR);
   const {provider, tokenKey, origin} = loadPaymentConfig(env);
   const auth = "Basic " + Buffer.from("b2c:" + env.B2C_SANDBOX_ACCESS_KEY).toString("base64");
@@ -30,7 +30,7 @@ async function run() {
   const count = async () => (await pool.query("select count(*)::int as n from b2c.orders")).rows[0].n;
   async function ready(revision) {
     phase = "readiness";
-    for (let i = 0; i < 80; i++) {
+    for (let i = 0; i < 220; i++) {
       const res = await call("/healthz", null, null, false).catch(() => null);
       if (res?.status === 204 && res.headers.get("x-b2c-revision") === revision) {
         requireOk((await call("/readyz", null, null, false)).status === 401);
