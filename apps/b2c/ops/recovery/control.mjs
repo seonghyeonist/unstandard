@@ -1,0 +1,35 @@
+import {openControl} from "../../scripts/control-client.mts";
+import {renderAdapter,tick} from "./render-retirement.mjs";
+import {readFileSync} from "node:fs";
+
+const actions = {
+  reserve:["planner","select control.reserve($1,$2,$3,$4,$5,$6)"],
+  arm:["approver","select control.arm($1,$2,$3)"],
+  created:["planner","select control.bind_target($1,$2,$3,$4,$5,0)"],
+  attest:["observer","select control.attest($1,$2,$3,$4,$5,$6,$7)"],
+  status:["observer",`select state,fence,next_try,lease_until,observed,final_proof from control.jobs where run=$1`],
+  tick:["runner"],
+};
+const env = process.env;
+let client;
+try {
+  const action = process.argv[2];
+  if (!Object.hasOwn(actions,action) || process.argv.length !== 3 || env.B2C_DATABASE_URL ||
+      env.B2C_TEST_RESEND_KEY || env.B2C_POLAR_ACCESS_TOKEN) throw Error();
+  const [role,sql] = actions[action];
+  client = await openControl(env.CONTROL_URL,env.CONTROL_HOST,"v12_"+role);
+  if (action === "tick") {
+    const failures = await tick(client,job => renderAdapter(job,env.SYNTHETIC_WORKSPACE,env.SYNTHETIC_RENDER_KEY),
+      signal => console.error(signal));
+    if (failures) process.exitCode=1;
+  } else {
+    const args = JSON.parse(readFileSync(0,"utf8"));
+    if (!Array.isArray(args) || args.some(x => typeof x !== "string")) throw Error();
+    const result = await client.query(sql,args);
+    if (result.rowCount !== 1) throw Error();
+    console.log(JSON.stringify(action === "status" ? result.rows[0] : {action,committed:true}));
+  }
+} catch {
+  console.error("control_action_unconfirmed");
+  process.exitCode=1;
+} finally { await client?.end().catch(() => {}); }

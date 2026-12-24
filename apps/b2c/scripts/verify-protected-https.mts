@@ -21,7 +21,8 @@ import {runPaymentJobs} from "../server/payment-worker.mts";
 import {runPersonalCardJobs} from "../server/personal-card-worker.mts";
 import {createMailSink} from "../server/mail-delivery.mts";
 import {mailbox} from "../server/support.mts";
-import {oneRecoveryMail, openRecoveryLedger, privateMailOrigin} from "./private-recovery-mail.mts";
+import {mailClaim, openControl} from "./control-client.mts";
+import {recoveryScope, oneRecoveryMail, openRecoveryLedger, privateMailOrigin} from "./private-recovery-mail.mts";
 import {readSessionCookie} from "../server/session.mts";
 
 // Only installed behind the per-run Basic gate. Neither route receives provider credentials.
@@ -175,9 +176,17 @@ if (privateMail && (process.env.CI || process.env.GITHUB_ACTIONS || process.stdi
   throw new Error("private_recovery_mail_preflight_failed");
 }
 const configuredOrigin = privateMail ? privateMailOrigin(process.env.B2C_ORIGIN ?? "") : undefined;
-const reservePrivateMail = privateMail ? await openRecoveryLedger(process.env.B2C_PRIVATE_MAIL_LEDGER ?? "", {
+const controlUrl = process.env.B2C_MAIL_CONTROL_URL;
+const controlHost = process.env.B2C_MAIL_CONTROL_HOST;
+if (privateMail && (controlUrl !== undefined || controlHost !== undefined) &&
+    (!controlUrl || !controlHost || process.env.B2C_PRIVATE_MAIL_LEDGER !== undefined ||
+     !/^https:\/\/[a-z0-9-]+\.onrender\.com$/.test(configuredOrigin!))) throw Error("private_mail_control_invalid");
+const mailScope = privateMail ? {
   runId: process.env.B2C_PRIVATE_MAIL_RUN_ID ?? "", origin: configuredOrigin!, inbox: privateInbox!, sender: privateSender!, revision,
-}) : undefined;
+} : undefined;
+const reservePrivateMail = mailScope ? controlUrl
+  ? mailClaim(mailScope.runId, recoveryScope(mailScope).trimEnd(), () => openControl(controlUrl, controlHost!, "v12_mail"))
+  : await openRecoveryLedger(process.env.B2C_PRIVATE_MAIL_LEDGER ?? "", mailScope) : undefined;
 if (!database.local || process.env.B2C_DB_FIXTURES !== "disposable-loopback" ||
     [Boolean(clientPath), pinggy, localhostRun].filter(Boolean).length !== (privateMail ? 0 : 1) || !/^[0-9a-f]{40}$/.test(revision)) {
   throw new Error("Protected HTTPS verification requires an isolated PostgreSQL fixture and a pinned revision");
