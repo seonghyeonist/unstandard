@@ -15,25 +15,39 @@ export async function openControl(uri: string, host: string, role: string) {
   client.on("error", () => { void client.end().catch(() => {}); });
   try {
     await client.connect();
-    const check = await client.query(`select current_database()='unstandard_control'
-      and not (rolsuper or rolcreaterole or rolcreatedb or rolreplication or rolbypassrls)
-      and not pg_has_role((select nspowner from pg_namespace where nspname='control'),'MEMBER')
-      and not pg_has_role((select datdba from pg_database where datname=current_database()),'MEMBER')
-      and pg_has_role($1::name,'USAGE')
-      and exists(select from pg_stat_ssl where pid=pg_backend_pid() and ssl)
-      and not exists(select from pg_auth_members m where m.member=pg_roles.oid and m.admin_option)
-      and not has_database_privilege(current_database(), 'CREATE,TEMP')
-      and not has_schema_privilege('control', 'CREATE')
-      and not exists(select from pg_class c where c.relnamespace='control'::regnamespace
-        and (c.relowner=pg_roles.oid or exists(select from aclexplode(c.relacl) a where a.grantee=pg_roles.oid)))
-      and not exists(select from pg_roles p where p.rolname<>current_user and p.rolname<>$1
-        and pg_has_role(p.oid,'MEMBER')) as ok from pg_roles where rolname=current_user`, [role]);
-    if (check.rows[0]?.ok !== true) throw Error();
+    await client.query("set search_path = pg_catalog");
+    const tls = await client.query("select ssl from pg_stat_ssl where pid=pg_backend_pid()");
+    if (tls.rows[0]?.ssl !== true || !await controlRoleAllowed(client,role)) throw Error();
     return client;
   } catch {
     await client.end().catch(() => {});
     throw Error("control_unavailable");
   }
+}
+
+// Called after mandatory certificate and TLS checks. Audit effective role
+// membership AND direct or PUBLIC grants, including SECURITY DEFINER functions.
+export async function controlRoleAllowed(client: pg.Client, role: string) {
+  const check = await client.query(`select current_database()='unstandard_control'
+      and not (rolsuper or rolcreaterole or rolcreatedb or rolreplication or rolbypassrls)
+      and not pg_has_role((select nspowner from pg_namespace where nspname='control'),'MEMBER')
+      and not pg_has_role((select datdba from pg_database where datname=current_database()),'MEMBER')
+      and pg_has_role($1::name,'USAGE')
+      and not exists(select from pg_auth_members m where m.member=pg_roles.oid and m.admin_option)
+      and not has_database_privilege(current_database(), 'CREATE,TEMP')
+      and not has_schema_privilege('control', 'CREATE')
+      and not exists(select from pg_class c where c.relnamespace='control'::regnamespace
+        and (c.relowner=pg_roles.oid or exists(select from aclexplode(c.relacl) a where a.grantee in (pg_roles.oid,0))))
+      and not exists(select from pg_proc f where f.pronamespace='control'::regnamespace
+        and (f.proowner=pg_roles.oid or exists(
+          select from aclexplode(coalesce(f.proacl,acldefault('f',f.proowner))) a
+          where a.grantee in (pg_roles.oid,0))))
+      and not exists(select from pg_attribute col join pg_class c on c.oid=col.attrelid
+        where c.relnamespace='control'::regnamespace and exists(
+          select from aclexplode(col.attacl) a where a.grantee in (pg_roles.oid,0)))
+      and not exists(select from pg_roles p where p.rolname<>current_user and p.rolname<>$1
+        and pg_has_role(p.oid,'MEMBER')) as ok from pg_roles where rolname=current_user`, [role]);
+  return check.rows[0]?.ok === true;
 }
 
 export function mailClaim(run: string, scope: string, connect: () => Promise<Pick<pg.Client,"query"|"end">>) {

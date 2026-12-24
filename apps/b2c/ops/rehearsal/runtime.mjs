@@ -16,7 +16,7 @@ export function validate(env) {
   scope(env);
   expect(env.B2C_PAYMENT_MODE === "sandbox" && env.B2C_AI_ENABLED === "false"
     && env.B2C_SANDBOX_CHECKOUT_PAUSED === "true" && env.B2C_RECOVERY_ADMISSION_REQUIRED === "true"
-    && !Object.keys(env).some(k => /^(B2C_LIVE_|B2C_TEST_|CONTROL_|SYNTHETIC_RENDER_|RENDER_API_|NEON_API_|RESEND_)/.test(k))
+    && !Object.keys(env).some(k => /^(B2C_LIVE_|B2C_TEST_|B2C_MAIL_CONTROL_|B2C_RECOVERY_LEDGER_|CONTROL_|RECOVERY_|SYNTHETIC_RENDER_|RENDER_API_|NEON_API_|RESEND_)/.test(k))
     && !env.B2C_LOCAL_MAIL_SINK && !env.RENDER_GIT_COMMIT
     && /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(env.B2C_EXPECT_DB_HOST)
     && new URL(env.B2C_DATABASE_URL).hostname === env.B2C_EXPECT_DB_HOST

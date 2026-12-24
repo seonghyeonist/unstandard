@@ -29,7 +29,7 @@ services:
       url: REPLACE_PINNED_PRIVATE_IMAGE_AT_DIGEST
       creds: {name: REPLACE_TEMP_READ_ONLY_REGISTRY}
     region: ohio
-    plan: starter
+    plan: 0.5c-512mb
     schedule: "* * * * *"
     autoDeployTrigger: "off"
     dockerCommand: node ops/recovery/control.mjs tick

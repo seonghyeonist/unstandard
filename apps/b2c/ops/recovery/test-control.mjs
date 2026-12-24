@@ -4,6 +4,7 @@ import {readFile} from "node:fs/promises";
 import {spawn,execFileSync} from "node:child_process";
 import {once} from "node:events";
 import pg from "pg";
+import {controlRoleAllowed} from "../../scripts/control-client.mts";
 import {databaseTarget} from "../../db/client.mts";
 import {authorize} from "./pg-authority.mjs";
 import {gateway as makeGateway} from "./gateway.mjs";
@@ -270,6 +271,22 @@ try {
     assert.equal(await probe(new URL(origin).host,o),401);
     assert.equal(await probe(new URL(origin).host),200);
   } finally {server.close();}
+  await root.query("revoke temporary on database unstandard_control from public");
+  await mail.query("set search_path = pg_catalog");
+  const allowed=()=>controlRoleAllowed(mail,"v12_mail");
+  assert.equal(await allowed(),true);
+  assert.equal(await controlRoleAllowed(mail,"v12_approver"),false);
+  for(const grant of ["execute on function control.arm","select(scope) on control.jobs"]) {
+    await root.query("grant "+grant+" to check_mail");
+    assert.equal(await allowed(),false);
+    await root.query("revoke "+grant+" from check_mail");
+    assert.equal(await allowed(),true);
+  }
+  await root.query("grant execute on function control.arm to public");
+  assert.equal(await allowed(),false);
+  await root.query("revoke execute on function control.arm from public");
+  assert.equal(await allowed(),true);
+  log("mail rejects direct arm, public arm and column grants, accepts withdrawal OK");
   log("104 synthetic tags, signed checkpoint, verifier-only release, replay denial OK");
 } finally {
   for(const c of clients.slice(1)) await c.end().catch(()=>{});

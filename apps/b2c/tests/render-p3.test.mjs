@@ -13,6 +13,7 @@ const env = {
 test("rehearsal rejects live settings, management keys, product origins and unpinned databases", () => {
   validate(env);
   for (const bad of [{B2C_LIVE_CHECKOUT:"enabled"}, {CONTROL_URL:"fixture"}, {B2C_PAYMENT_MODE:"live"},
+    {B2C_MAIL_CONTROL_URL:"bad"},{B2C_RECOVERY_LEDGER_KEY:"bad"},{RECOVERY_VERIFIER_TOKEN:"bad"},
     {B2C_AI_ENABLED:"true"},{B2C_RECOVERY_ADMISSION_REQUIRED:"false"}, {B2C_SANDBOX_CHECKOUT_PAUSED:"false"},
     {B2C_ORIGIN:"https://unstandard.app"}, {B2C_EXPECT_DB_HOST:"another.invalid"}, {RENDER_GIT_COMMIT:"bad"}]) {
     assert.throws(() => validate({...env,...bad}));
