@@ -23,7 +23,7 @@ CREATE TABLE jobs (
  reserved_at timestamptz NOT NULL DEFAULT date_trunc('milliseconds',clock_timestamp()),
  state text NOT NULL DEFAULT 'RESERVED' CHECK(state IN ('RESERVED','ARMED','CREATED','RETIRING','VERIFIED')),
  target text, created_at timestamptz, armed_proof digest, next_try timestamptz,
- fence bigint NOT NULL DEFAULT 0, lease_until timestamptz, observed digest, final_proof digest,
+ fence bigint NOT NULL DEFAULT 0, lease_until timestamptz, retirement_requested_at timestamptz, observed digest, final_proof digest,
  UNIQUE(kind,owner_id,target),
  CHECK ((kind='neon' AND owner_id ~ '^org-[a-z0-9-]{1,56}$') OR
         (kind<>'neon' AND owner_id ~ '^tea-[a-z0-9]{8,50}$' AND encode(sha256(convert_to(owner_id,'UTF8')),'hex') <> 'b2516bae86f34b64b6181e62495bc8311b01506a4e06ad46a90d0dd1abf48516')),
@@ -61,11 +61,26 @@ BEGIN
  IF NOT FOUND THEN RAISE EXCEPTION 'binding rejected'; END IF;
  INSERT INTO history(run,event,fence) VALUES(r,'CREATED',f);
 END $$;
+-- Creator can give up the resource early, including an uncertain create.
+-- The independent runner still owns deletion and verifies its exact target.
+CREATE FUNCTION request_retirement(r uuid,s digest) RETURNS void LANGUAGE plpgsql
+ SECURITY DEFINER SET search_path=pg_catalog,control,pg_temp AS $$
+DECLARE n timestamptz:=clock_timestamp();
+BEGIN
+ UPDATE jobs SET retirement_requested_at=n,
+ next_try=least(next_try,greatest(n,reserved_at+interval '5 minutes 1 second'))
+ WHERE run=r AND scope=s AND state IN ('ARMED','CREATED') AND retirement_requested_at IS NULL;
+ IF FOUND THEN
+   INSERT INTO history(run,event) VALUES(r,'RETIREMENT_REQUESTED');
+ ELSIF NOT EXISTS(SELECT 1 FROM jobs WHERE run=r AND scope=s AND retirement_requested_at IS NOT NULL) THEN
+   RAISE EXCEPTION 'not eligible for early retirement';
+ END IF;
+END $$;
 CREATE FUNCTION take_mail(r uuid,s digest) RETURNS boolean LANGUAGE plpgsql
  SECURITY DEFINER SET search_path=pg_catalog,control,pg_temp AS $$
 BEGIN
  PERFORM 1 FROM jobs WHERE run=r AND scope=s AND state='CREATED' AND kind='service'
- AND clock_timestamp()<next_try FOR UPDATE;
+ AND retirement_requested_at IS NULL AND clock_timestamp()<next_try FOR UPDATE;
  IF NOT FOUND THEN RETURN false; END IF;
  INSERT INTO attempts(run,scope) VALUES(r,s) ON CONFLICT DO NOTHING;
  RETURN FOUND;
@@ -120,7 +135,7 @@ CREATE TABLE locks(lineage uuid PRIMARY KEY, value jsonb NOT NULL);
 CREATE TABLE deletions(lineage uuid,tag text, generation bigint NOT NULL, PRIMARY KEY(lineage,tag));
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA control FROM public;
 REVOKE ALL ON ALL TABLES IN SCHEMA control FROM public;
-GRANT EXECUTE ON FUNCTION reserve TO v12_planner;
+GRANT EXECUTE ON FUNCTION reserve,request_retirement TO v12_planner;
 GRANT EXECUTE ON FUNCTION arm TO v12_approver;
 GRANT EXECUTE ON FUNCTION bind_target TO v12_planner,v12_runner;
 GRANT EXECUTE ON FUNCTION claim,held,finish_round TO v12_runner;

@@ -153,6 +153,39 @@ try {
   await assert.rejects(observer.query(attest,params));
   assert.equal((await take(runner)).rowCount,0);
   log("lease race, stale fence, deadline retries, independent closure OK");
+  // Ending a rehearsal should not leave paid resources waiting 20 hours.
+  // A close during the creation window must still leave time to reconcile
+  // a late or lost create response, and immediately refuse any new mail.
+  const early=randomUUID(),earlyScope="e".repeat(64),earlyId="srv-cccccccccc";
+  await add(early,earlyScope);
+  await assert.rejects(planner.query("select control.request_retirement($1,$2)",[early,earlyScope]),/not eligible/);
+  await approver.query(arm,[early,earlyScope]);
+  await planner.query(bind,[early,earlyScope,lineage,earlyId]);
+  const close="select control.request_retirement($1,$2)";
+  await assert.rejects(observer.query(close,[early,earlyScope]),{code:"42501"});
+  await assert.rejects(planner.query(close,[early,scope]),/not eligible/);
+  await planner.query(close,[early,earlyScope]);
+  await planner.query(close,[early,earlyScope]);
+  const earlyRow=(await observer.query("select * from control.jobs where run=$1",[early])).rows[0];
+  assert.ok(earlyRow.retirement_requested_at);
+  assert.equal(+earlyRow.next_try-+earlyRow.reserved_at,301000);
+  assert.equal((await observer.query("select count(*)::int n from control.history where run=$1 and event='RETIREMENT_REQUESTED'",[early])).rows[0].n,1);
+  assert.equal((await mail.query(claim,[early,earlyScope])).rows[0].won,false);
+  assert.equal((await runner.query("select * from control.claim($1)",[early])).rowCount,0);
+  await root.query("update control.jobs set reserved_at=now()-interval '6 minutes',created_at=now()-interval '5 minutes 59 seconds',next_try=now() where run=$1",[early]);
+  let removed=false;
+  await tick(runner,j=>{
+    assert.equal(j.run,early);
+    const row={id:earlyId,name:"unstandard-rehearsal-"+early.replaceAll("-",""),ownerId:owner,
+      environmentId:parent,createdAt:j.created_at.toISOString()};
+    return {list:async()=>removed?[]:[row],detail:async()=>removed?null:row,remove:async()=>{removed=true;}};
+  },()=>{throw Error("unexpected early-retirement alert");},async()=>{});
+  assert.ok(removed);
+  const retired=(await observer.query("select * from control.jobs where run=$1",[early])).rows[0];
+  await observer.query(attest,[early,earlyScope,retired.fence,retired.observed,"1".repeat(64),"2".repeat(64),"3".repeat(64)]);
+  assert.equal((await observer.query("select state from control.jobs where run=$1",[early])).rows[0].state,"VERIFIED");
+  log("early close waits for create window, blocks mail, independent retirement OK");
+
 
   const keys = generateKeyPairSync("ed25519");
   const [m,o,v,a] = Array.from({length:4},()=>randomBytes(32).toString("hex"));

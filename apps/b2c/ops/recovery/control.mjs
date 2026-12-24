@@ -6,8 +6,9 @@ const actions = {
   reserve:["planner","select control.reserve($1,$2,$3,$4,$5,$6)"],
   arm:["approver","select control.arm($1,$2,$3)"],
   created:["planner","select control.bind_target($1,$2,$3,$4,$5,0)"],
+  finish:["planner","select control.request_retirement($1,$2)"],
   attest:["observer","select control.attest($1,$2,$3,$4,$5,$6,$7)"],
-  status:["observer",`select state,fence,next_try,lease_until,observed,final_proof from control.jobs where run=$1`],
+  status:["observer",`select state,fence,next_try,lease_until,retirement_requested_at,observed,final_proof from control.jobs where run=$1`],
   tick:["runner"],
 };
 const env = process.env;
