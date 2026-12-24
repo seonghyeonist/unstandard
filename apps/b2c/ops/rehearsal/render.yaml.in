@@ -1,0 +1,33 @@
+# Review template, never sync directly. Bind only inside the attested synthetic environment.
+services:
+  - type: web
+    name: unstandard-rehearsal-REPLACE_RUN_HEX
+    runtime: image
+    image:
+      url: REPLACE_PRIVATE_IMAGE_BY_DIGEST
+      creds:
+        name: REPLACE_EPHEMERAL_READ_ONLY_CREDENTIAL_NAME
+    plan: free
+    autoDeployTrigger: "off"
+    region: ohio
+    healthCheckPath: /healthz
+    dockerCommand: node entry.mjs web
+    envVars:
+      - {key: B2C_PAYMENT_MODE, value: sandbox}
+      - {key: B2C_AI_ENABLED, value: "false"}
+      - {key: B2C_SANDBOX_CHECKOUT_PAUSED, value: "true"}
+      - {key: B2C_RECOVERY_ADMISSION_REQUIRED, value: "true"}
+      - {key: B2C_ORIGIN, sync: false}
+      - {key: B2C_SANDBOX_ACCESS_KEY, sync: false}
+      - {key: B2C_PAYMENT_TOKEN_KEY, sync: false}
+      - {key: B2C_DATABASE_URL, sync: false}
+      - {key: B2C_EXPECT_DB_HOST, sync: false}
+      - {key: B2C_RECOVERY_ADMISSION_ORIGIN, sync: false}
+      - {key: B2C_RECOVERY_ADMISSION_TOKEN, sync: false}
+      - {key: B2C_RECOVERY_ADMISSION_LINEAGE, sync: false}
+      - {key: B2C_RECOVERY_ADMISSION_GENERATION, sync: false}
+      - {key: B2C_RECOVERY_ADMISSION_RECEIPT, sync: false}
+      - {key: B2C_POLAR_ACCESS_TOKEN, sync: false}
+      - {key: B2C_POLAR_ORGANIZATION_ID, sync: false}
+      - {key: B2C_POLAR_PRODUCT_ID, sync: false}
+      - {key: B2C_POLAR_WEBHOOK_SECRET, sync: false}

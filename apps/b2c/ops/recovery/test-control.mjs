@@ -111,8 +111,12 @@ try {
   await approver.query(arm,[r2,s2]);
   await planner.query(bind,[r2,s2,lineage,"srv-bbbbbbbbbb"]);
   const m2 = await connect("check_mail");
+  await planner.query("begin isolation level repeatable read");
+  await planner.query("select state from control.jobs where run=$1",[r2]);
   const wins = await Promise.all([mail,m2].map(c=>c.query(claim,[r2,s2])));
   assert.equal(wins.filter(x=>x.rows[0].won).length,1);
+  await assert.rejects(planner.query("select control.request_retirement($1,$2)",[r2,s2]),{code:"40001"});
+  await planner.query("rollback");
   log("SIGKILL after commit, clean process denial, concurrent mail 1/2 OK");
   const take = c => c.query("select * from control.claim($1)",[run]);
   assert.equal((await take(runner)).rowCount,0);
@@ -182,8 +186,31 @@ try {
   },()=>{throw Error("unexpected early-retirement alert");},async()=>{});
   assert.ok(removed);
   const retired=(await observer.query("select * from control.jobs where run=$1",[early])).rows[0];
+  assert.ok(retired.provider_seen_at);
+  // Delayed observer arrives after deadline but before the next scheduler tick.
+  await root.query("update control.jobs set reserved_at=now()-interval '25 hours' where run=$1",[early]);
   await observer.query(attest,[early,earlyScope,retired.fence,retired.observed,"1".repeat(64),"2".repeat(64),"3".repeat(64)]);
   assert.equal((await observer.query("select state from control.jobs where run=$1",[early])).rows[0].state,"VERIFIED");
+  assert.equal((await observer.query("select 1 from control.history where run=$1 and event='BREACH'",[early])).rowCount,1);
+  await planner.query(close,[r2,s2]);
+  const drain=await root.query(`select j.next_try>=a.claimed_at+interval '10 minutes' as protected
+    from control.jobs j join control.attempts a using(run) where j.run=$1`,[r2]);
+  assert.equal(drain.rows[0].protected,true);
+  // This planner did not see the POST reply until after requesting close.
+  const late=randomUUID(),lateScope="c".repeat(64),lateId="srv-zzzzzzzzzz";
+  await add(late,lateScope);
+  await approver.query(arm,[late,lateScope]);
+  await planner.query(close,[late,lateScope]);
+  await planner.query(bind,[late,lateScope,lineage,lateId]);
+  assert.equal((await mail.query(claim,[late,lateScope])).rows[0].won,false);
+  await root.query("update control.jobs set reserved_at=now()-interval '1199 minutes',next_try=now() where run=$1",[late]);
+  const preDeadline=(await runner.query("select * from control.claim($1)",[late])).rows[0];
+  assert.equal(+preDeadline.next_try-+preDeadline.reserved_at,1200*60000);
+  assert.equal(+preDeadline.lease_until,+preDeadline.next_try);
+  await assert.rejects(runner.query("select control.finish_round($1,$2,$3)",[late,preDeadline.fence,lateScope]),/stale lease/);
+  await assert.rejects(planner.query("select control.sight($1,$2,$3)",[late,preDeadline.fence,lateId]),{code:"42501"});
+  await assert.rejects(runner.query("select control.sight($1,$2,$3)",[late,preDeadline.fence,earlyId]),/stale sighting/);
+  log("in-flight grace, delayed attestation, late binding, missing sighting and 20h fallback OK");
   log("early close waits for create window, blocks mail, independent retirement OK");
 
 

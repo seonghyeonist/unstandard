@@ -23,7 +23,7 @@ CREATE TABLE jobs (
  reserved_at timestamptz NOT NULL DEFAULT date_trunc('milliseconds',clock_timestamp()),
  state text NOT NULL DEFAULT 'RESERVED' CHECK(state IN ('RESERVED','ARMED','CREATED','RETIRING','VERIFIED')),
  target text, created_at timestamptz, armed_proof digest, next_try timestamptz,
- fence bigint NOT NULL DEFAULT 0, lease_until timestamptz, retirement_requested_at timestamptz, observed digest, final_proof digest,
+ fence bigint NOT NULL DEFAULT 0, lease_until timestamptz, retirement_requested_at timestamptz, mail_drain_until timestamptz, provider_seen_at timestamptz, observed digest, final_proof digest,
  UNIQUE(kind,owner_id,target),
  CHECK ((kind='neon' AND owner_id ~ '^org-[a-z0-9-]{1,56}$') OR
         (kind<>'neon' AND owner_id ~ '^tea-[a-z0-9]{8,50}$' AND encode(sha256(convert_to(owner_id,'UTF8')),'hex') <> 'b2516bae86f34b64b6181e62495bc8311b01506a4e06ad46a90d0dd1abf48516')),
@@ -65,10 +65,15 @@ END $$;
 -- The independent runner still owns deletion and verifies its exact target.
 CREATE FUNCTION request_retirement(r uuid,s digest) RETURNS void LANGUAGE plpgsql
  SECURITY DEFINER SET search_path=pg_catalog,control,pg_temp AS $$
-DECLARE n timestamptz:=clock_timestamp();
+DECLARE n timestamptz;
 BEGIN
+ -- Serialize against take_mail before inspecting an in-flight reservation.
+ -- Ten minutes cover the eight-minute receipt reader plus HTTP and card checks.
+ -- No grace period can override the original 20-hour deadline.
+ PERFORM 1 FROM jobs WHERE run=r AND scope=s FOR UPDATE;
+ n:=clock_timestamp();
  UPDATE jobs SET retirement_requested_at=n,
- next_try=least(next_try,greatest(n,reserved_at+interval '5 minutes 1 second'))
+ next_try=least(next_try,greatest(n,mail_drain_until,reserved_at+interval '5 minutes 1 second'))
  WHERE run=r AND scope=s AND state IN ('ARMED','CREATED') AND retirement_requested_at IS NULL;
  IF FOUND THEN
    INSERT INTO history(run,event) VALUES(r,'RETIREMENT_REQUESTED');
@@ -78,12 +83,19 @@ BEGIN
 END $$;
 CREATE FUNCTION take_mail(r uuid,s digest) RETURNS boolean LANGUAGE plpgsql
  SECURITY DEFINER SET search_path=pg_catalog,control,pg_temp AS $$
+DECLARE claimed timestamptz;
 BEGIN
  PERFORM 1 FROM jobs WHERE run=r AND scope=s AND state='CREATED' AND kind='service'
- AND retirement_requested_at IS NULL AND clock_timestamp()<next_try FOR UPDATE;
+ AND retirement_requested_at IS NULL FOR UPDATE;
  IF NOT FOUND THEN RETURN false; END IF;
- INSERT INTO attempts(run,scope) VALUES(r,s) ON CONFLICT DO NOTHING;
- RETURN FOUND;
+ claimed:=clock_timestamp();
+ IF NOT EXISTS (SELECT 1 FROM jobs WHERE run=r
+   AND claimed+interval '10 minutes'<next_try) THEN RETURN false; END IF;
+ INSERT INTO attempts(run,scope,claimed_at) VALUES(r,s,claimed) ON CONFLICT DO NOTHING;
+ IF NOT FOUND THEN RETURN false; END IF;
+ -- Updating the same row forces stale REPEATABLE READ planners to retry.
+ UPDATE jobs SET mail_drain_until=claimed+interval '10 minutes' WHERE run=r;
+ RETURN true;
 END $$;
 CREATE FUNCTION claim(r uuid) RETURNS SETOF jobs LANGUAGE plpgsql
  SECURITY DEFINER SET search_path=pg_catalog,control,pg_temp AS $$
@@ -97,7 +109,9 @@ BEGIN
    INSERT INTO history(run,event,fence) VALUES(r,'BREACH',j.fence);
  END IF;
  IF j.next_try>n OR j.lease_until>n THEN RETURN; END IF;
- final_at:=j.reserved_at+interval '1410 minutes';
+ -- Early retries must not push the normal 20h or emergency 23h30 sweep back.
+ final_at:=j.reserved_at+CASE WHEN n<j.reserved_at+interval '20 hours'
+   THEN interval '20 hours' ELSE interval '1410 minutes' END;
  UPDATE jobs SET state='RETIRING', fence=fence+1, lease_until=least(n+interval '4 minutes',CASE WHEN n<final_at THEN final_at END),
  next_try=least(n+interval '15 minutes',CASE WHEN n<final_at THEN final_at END)
  WHERE run=r RETURNING * INTO j;
@@ -109,12 +123,23 @@ CREATE FUNCTION held(r uuid,f bigint,id text) RETURNS boolean LANGUAGE sql
  SELECT EXISTS(SELECT 1 FROM jobs WHERE run=r AND state='RETIRING' AND fence=f
  AND lease_until>clock_timestamp() AND target=id)
 $$;
+-- A planner-supplied ID cannot by itself turn two 404s into verified disposal.
+-- Persist the runner's list+detail check before DELETE so a lost reply is recoverable.
+CREATE FUNCTION sight(r uuid,f bigint,id text) RETURNS void LANGUAGE plpgsql
+ SECURITY DEFINER SET search_path=pg_catalog,control,pg_temp AS $$
+BEGIN
+ UPDATE jobs SET provider_seen_at=clock_timestamp()
+ WHERE run=r AND state='RETIRING' AND fence=f AND target=id
+ AND kind IN ('service','postgres') AND lease_until>clock_timestamp();
+ IF NOT FOUND THEN RAISE EXCEPTION 'stale sighting'; END IF;
+ INSERT INTO history(run,event,fence) VALUES(r,'PROVIDER_SEEN',f);
+END $$;
 CREATE FUNCTION finish_round(r uuid,f bigint,e control.digest) RETURNS void LANGUAGE plpgsql
  SECURITY DEFINER SET search_path=pg_catalog,control,pg_temp AS $$
 BEGIN
- UPDATE jobs SET lease_until=NULL,observed=coalesce(e,observed)
+ UPDATE jobs SET lease_until=NULL,observed=e
  WHERE run=r AND state='RETIRING' AND fence=f AND lease_until>clock_timestamp()
- AND (e IS NULL OR target IS NOT NULL);
+ AND (e IS NULL OR (target IS NOT NULL AND provider_seen_at IS NOT NULL));
  IF NOT FOUND THEN RAISE EXCEPTION 'stale lease'; END IF;
  INSERT INTO history(run,event,fence,proof) VALUES(r,CASE WHEN e IS NULL THEN 'RETRY' ELSE 'OBSERVED' END,f,e);
 END $$;
@@ -127,6 +152,10 @@ BEGIN
  AND inventory IS NOT NULL AND keys_proof IS NOT NULL AND billing IS NOT NULL
  AND EXISTS(SELECT 1 FROM history WHERE run=r AND event='OBSERVED' AND fence=f AND proof=e);
  IF NOT FOUND THEN RAISE EXCEPTION 'missing proof or stale round'; END IF;
+ -- A delayed observer can finalize between ticks. Record the breach even then.
+ INSERT INTO history(run,event,fence)
+ SELECT r,'BREACH',f FROM jobs WHERE run=r AND clock_timestamp()>=reserved_at+interval '24 hours'
+ AND NOT EXISTS (SELECT 1 FROM history WHERE run=r AND event='BREACH');
  INSERT INTO history(run,event,fence,proof) VALUES(r,'KEYS',f,keys_proof),(r,'BILLING',f,billing),(r,'VERIFIED',f,inventory);
 END $$;
 -- Dedicated authority. Immutable used operation IDs, signed receipts and deletion tags.
@@ -138,7 +167,7 @@ REVOKE ALL ON ALL TABLES IN SCHEMA control FROM public;
 GRANT EXECUTE ON FUNCTION reserve,request_retirement TO v12_planner;
 GRANT EXECUTE ON FUNCTION arm TO v12_approver;
 GRANT EXECUTE ON FUNCTION bind_target TO v12_planner,v12_runner;
-GRANT EXECUTE ON FUNCTION claim,held,finish_round TO v12_runner;
+GRANT EXECUTE ON FUNCTION claim,held,sight,finish_round TO v12_runner;
 GRANT EXECUTE ON FUNCTION attest TO v12_observer;
 GRANT EXECUTE ON FUNCTION take_mail TO v12_mail;
 GRANT SELECT ON jobs,history TO v12_runner,v12_planner,v12_observer,v12_approver;

@@ -12,6 +12,8 @@ import type { PairOperation } from "./pair-repository.mts";
 import { servePair } from "./pair-page.mts";
 import { serveInvite } from "./invite-page.mts";
 import { servePersonalCard } from "./personal-card-page.mts";
+import { hasSandboxAccess, polarWebhookPath, sandboxAuthChallenge } from "./sandbox-access.mts";
+import { merchantReview } from "./merchant-review.mts";
 import { renderHelp } from "./support.mts";
 import { serveCheckout } from "./checkout.mts";
 import { landingPolicy, renderLanding } from "../src/landing.mjs";
@@ -60,6 +62,7 @@ async function readUpdate(req: HttpRequest) {
 }
 
 type AppOptions = {
+  reviewKey?: string;
   live?: boolean;
   checkoutPaused?: boolean;
   payment?: ReturnType<typeof createPaymentHandler>;
@@ -72,6 +75,11 @@ type AppOptions = {
 };
 
 export function createAppHandler(repository: Repository, origin: string, options: AppOptions = {}) {
+  const reviewKey = options.reviewKey;
+  if (reviewKey !== undefined && (!/^[a-f0-9]{64}$/i.test(reviewKey) ||
+      options.live !== false || options.checkoutPaused !== true || !options.payment)) {
+    throw Error("invalid_merchant_review_config");
+  }
   const expectedOrigin = new URL(origin);
   const loopbackHttp = expectedOrigin.protocol === "http:" &&
     ["127.0.0.1", "localhost", "[::1]"].includes(expectedOrigin.hostname);
@@ -82,15 +90,30 @@ export function createAppHandler(repository: Repository, origin: string, options
   return async (req: HttpRequest, res: HttpResponse) => {
     const path = req.url?.split("?", 1)[0] ?? "";
     try {
+      // No market is approved for admission in review mode. Preserve existing
+      // paid order claims, recovery and signed webhook processing.
+      const review = reviewKey !== undefined && ["/merchant-review", "/", "/api/b2c/landing"].includes(path);
+      if (reviewKey !== undefined && path !== polarWebhookPath) {
+        if (!hasSandboxAccess(reviewKey, req.headers.authorization)) {
+          res.writeHead(401, {"Cache-Control": "no-store", "WWW-Authenticate": sandboxAuthChallenge});
+          res.end();
+          return;
+        }
+        if (["/api/b2c/orders", "/api/b2c/me/invite", "/api/b2c/invites/claim",
+          "/api/b2c/invite", "/invite", "/api/b2c/invite-script"].includes(path)) {
+          return json(res, 403, {error: "enrollment_closed"});
+        }
+      }
       const page = path === "/api/b2c/checkout" ? "/checkout" : path === "/api/b2c/recover" ? "/recover" : path;
       if (servePersonalCard(req, res, path) || serveInvite(req, res, path) || servePair(req, res, path)) return;
       if (options.payment && serveCheckout(req, res, page, options.live, options.checkoutPaused)) return;
-      if ((path === "/help" || path === "/api/b2c/help") && (req.method === "GET" || req.method === "HEAD")) {
+      if ((review || path === "/help" || path === "/api/b2c/help") && (req.method === "GET" || req.method === "HEAD")) {
         const ko = new URLSearchParams(req.url?.split("?", 2)[1]).get("lang") === "ko";
         res.writeHead(200, {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
           "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff",
           "Content-Security-Policy": "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"});
-        res.end(req.method === "HEAD" ? undefined : renderHelp(ko, process.env.B2C_SUPPORT_EMAIL));
+        const render = review ? merchantReview : renderHelp;
+        res.end(req.method === "HEAD" ? undefined : render(ko, process.env.B2C_SUPPORT_EMAIL));
         return;
       }
       if (options.payment && await options.payment(req, res, path)) return;

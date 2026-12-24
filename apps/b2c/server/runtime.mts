@@ -3,6 +3,7 @@ import { createFunnelRecorder } from "./funnel.mts";
 import { productRate } from "./product-rate.mts";
 import type { HttpRequest } from "./request.mts";
 import { connectDatabase, databaseTarget } from "../db/client.mts";
+import { merchantReviewKey } from "./merchant-review.mts";
 import { createAppHandler } from "./http.mts";
 import { loadRuntimePaymentConfig } from "./payment-config.mts";
 import { createPaymentHandler } from "./payment-http.mts";
@@ -18,6 +19,7 @@ export function createRuntime(env: NodeJS.ProcessEnv, platformIp?: (req: HttpReq
   if (!origin) throw new Error("B2C_ORIGIN is required");
   const settings = env.B2C_PAYMENT_MODE ? loadRuntimePaymentConfig(env, !platformIp) : null;
   if (platformIp && !settings) throw new Error("Sandbox config required for the isolated hosted runtime");
+  const reviewKey = merchantReviewKey(env, settings?.provider.mode, settings?.provider.checkoutEnabled);
   const disposableLoopback = env.NODE_ENV !== "production" && env.B2C_DB_FIXTURES === "disposable-loopback" &&
     !platformIp && env.B2C_BIND_HOST !== "0.0.0.0" && databaseTarget(env).local;
   const useAi = env.B2C_AI_ENABLED === "true" && env.B2C_AI_PROVIDER === "synthetic" &&
@@ -33,6 +35,7 @@ export function createRuntime(env: NodeJS.ProcessEnv, platformIp?: (req: HttpReq
     if (!await writeAdmission?.()) await record(...args);
   };
   const handler = createAppHandler(createRepository(db), origin, {
+    reviewKey,
     checkoutPaused: settings?.provider.checkoutEnabled === false,
     live: settings?.provider.mode === "live",
     serveStatic: !platformIp,

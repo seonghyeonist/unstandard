@@ -11,7 +11,7 @@ const job={run,lineage,scope:"b".repeat(64),reserved_at:new Date(start),kind:"se
 const item={id:"srv-aaaaaaaa",ownerId:job.owner_id,environmentId:job.parent_ref,
   createdAt:new Date(start+500).toISOString(),name:"unstandard-rehearsal-"+run.replaceAll("-","")};
 const wait=async()=>{};
-const guard={held:async()=>true,bind:wait};
+const guard={held:async()=>true,bind:wait,sight:wait};
 
 test("Render lost create and delete responses require durable binding, list and detail twice",async()=>{
   let deleted=false,bound=false,reads=0;
@@ -58,20 +58,80 @@ test("Render cannot attest from DELETE success, 503 or 404 alone",async()=>{
   await assert.rejects(reconcile({...job,target:item.id},{list:async()=>[item],detail:async()=>null},guard,wait));
 });
 
-test("Launch broker fence excludes existing projects and ambiguous identity after lost POST",async()=>{
-  const scope={...job,kind:"neon",owner_id:"org-example",parent_ref:"member-fixture"};
-  const old={id:"old",org_id:scope.owner_id,access:"VIEWER"};
-  const p={id:"new",org_id:scope.owner_id,pg_version:17,name:item.name,creator:scope.parent_ref,
-    access:"ADMIN",lineage,created_at:item.createdAt};
-  const clock={now:()=>start+72000001,sleep:wait};
-  let gone=false;
-  const base={org:scope.owner_id,role:"viewer",identity:scope.parent_ref,complete:true,active:[old,p],recoverable:[]};
-  for(const patch of [{role:"admin"},{complete:false},{active:[old,{...p,lineage:randomUUID()}]},
-    {active:[old,p,{...p,id:"copy"}]},{active:[{...old,access:"ADMIN"},p]},{active:[old,{...p,creator:"other"}]}])
-    await assert.rejects(launchAdapter(scope,{inspect:async()=>({...base,...patch})},["old"],clock).retire(guard));
-  const proof=await launchAdapter(scope,{inspect:async()=>gone?{...base,active:[old],recoverable:[p]}:base,
-    removeBound:async id=>{assert.equal(id,p.id);gone=true;}},["old"],clock).retire(guard);
-  assert.match(proof,/^[a-f0-9]{64}$/);
+function launchFixture(role="viewer") {
+  const actor="member-fixture", observer="audit", creator=role==="viewer"?actor:"provisioner";
+  const scope={...job,kind:"neon",owner_id:"org-example",parent_ref:actor,role,observer,creator,
+    reserved_at:new Date(start),armed_proof:"a".repeat(64),state:"RETIRING",created_at:null};
+  const baseline=["one","two","three","four"];
+  const old=baseline.map(id=>({id,org_id:scope.owner_id,access:role==="viewer"?"VIEWER":"NONE",
+    name:id,sql:false,connectionString:false}));
+  const p={id:"new",org_id:scope.owner_id,pg_version:17,name:item.name,creator,
+    access:"ADMIN",lineage,created_at:item.createdAt,reservation:scope.armed_proof,
+    grant:role==="viewer"?"creator":"explicit"};
+  const auth={org:scope.owner_id,role,identity:actor,principal:"org_member",attested:true,
+    shared:false,projectsComplete:true,adminProjects:[p.id]};
+  const view={org:scope.owner_id,identity:observer,subject:actor,attested:true,shared:false,
+    readOnly:true,activeComplete:true,recoverableComplete:true,active:[...old,p],recoverable:[]};
+  const removed=[];
+  const broker={inspect:async()=>auth,observer:{inventory:async()=>view},
+    removeBound:async id=>{removed.push(id);view.active=old;view.recoverable=[p];}};
+  const adapter=()=>launchAdapter(scope,broker,baseline,{now:()=>start+72000001,sleep:wait});
+  return {scope,baseline,old,p,auth,view,broker,removed,adapter};
+}
+
+for (const role of ["viewer","collaborator"]) {
+  test("Launch "+role+" recovers lost creation with immutable reservation and independent inventory",async()=>{
+    const {scope,baseline,p,removed,adapter}=launchFixture(role);
+    const instance=adapter();
+    baseline[0]=p.id;
+    scope.reserved_at.setTime(0);
+    scope.lineage=randomUUID();
+    let binds=0;
+    const proof=await instance.retire({...guard,bind:async(id,time)=>{
+      assert.equal(id,p.id);assert.equal(time.toISOString(),p.created_at);binds++;
+    }});
+    assert.equal(binds,1);
+    assert.deepEqual(removed,[p.id]);
+    assert.match(proof,/^[a-f0-9]{64}$/);
+  });
+
+  test("Launch "+role+" refuses unproven permissions, drift and incomplete lists",async()=>{
+    for (const mutate of [
+      f=>f.auth.role="admin",f=>f.auth.attested=false,f=>f.auth.shared=true,
+      f=>f.auth.principal="api_key_org",f=>f.auth.projectsComplete=false,
+      f=>f.auth.adminProjects.push("one"),f=>f.auth.adminProjects=["other"],
+      f=>f.view.identity=f.auth.identity,f=>f.view.subject="other",f=>f.view.shared=true,
+      f=>f.view.activeComplete=false,f=>f.view.recoverableComplete=false,f=>f.view.readOnly=false,
+      f=>f.view.active.pop(),f=>f.view.recoverable.push({...f.p,id:"copy"}),
+      f=>f.old[0].access="ADMIN",f=>f.old[0].sql=true,f=>delete f.old[1].connectionString,
+      f=>f.old[2].connectionString=true,f=>f.p.creator="other",f=>f.p.grant="implicit",
+      f=>f.p.lineage=randomUUID(),f=>delete f.p.reservation,f=>f.p.created_at=new Date(start-1).toISOString(),
+      f=>f.p.created_at=new Date(start+300000).toISOString(),
+    ]) {
+      const f=launchFixture(role);
+      mutate(f);
+      await assert.rejects(f.adapter().retire(guard),/launch/,String(mutate));
+      assert.deepEqual(f.removed,[]);
+    }
+  });
+}
+
+test("Launch rejects partial binding, missing reservation or mutable creation timestamp",async()=>{
+  for (const patch of [{target:"new"},{created_at:new Date(item.createdAt)},{armed_proof:null},
+    {target:"one",created_at:new Date(item.createdAt)},{state:"RESERVED"},{observer:"member-fixture"},
+    {creator:"other"},{role:"collaborator"}]) {
+    const f=launchFixture();
+    Object.assign(f.scope,patch);
+    assert.throws(f.adapter,/invalid_launch/);
+  }
+  const f=launchFixture();
+  let reads=0;
+  f.broker.observer.inventory=async()=>{
+    if (++reads===2) f.p.created_at=new Date(start+501).toISOString();
+    return f.view;
+  };
+  await assert.rejects(f.adapter().retire(guard),/unsafe_launch_target/);
+  assert.deepEqual(f.removed,[]);
 });
 
 test("mail failure cannot fall through to delivery or retry",async()=>{

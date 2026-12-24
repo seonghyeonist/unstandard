@@ -72,6 +72,7 @@ export async function reconcile(job, provider, guard, wait = sleep) {
     if (hits.length>1 || (!hits.length && !id)) throw Error("ambiguous_inventory");
     if (!hits.length) {
       if (await provider.detail(id) !== null) throw Error("inconsistent_inventory");
+      if (!attempted && (!job.provider_seen_at || !Number.isFinite(created))) throw Error("target_never_observed");
       if (++absent===2) return digest([job.run,job.scope,job.fence,id,created,"absent-twice"]);
       continue;
     }
@@ -81,7 +82,8 @@ export async function reconcile(job, provider, guard, wait = sleep) {
     validate(await provider.detail(id));
     if (!job.target && !attempted) await guard.bind(id,new Date(created));
     if (!attempted) {
-      if (!await guard.held(id)) throw Error("lost_fence");
+      await guard.sight(id);
+      if (await guard.held(id)!==true) throw Error("lost_fence");
       attempted = true;
       // Never immediately repeat DELETE after ambiguous transport or 503.
       try { await provider.remove(id); } catch { /* independent reads decide */ }
@@ -104,6 +106,7 @@ export async function tick(client, makeAdapter, alert, wait = sleep) {
     const guard = {
       bind: (id,t) => client.query("select control.bind_target($1,$2,$3,$4,$5,$6)",
         [run,job.scope,job.lineage,id,t,job.fence]),
+      sight: id => client.query("select control.sight($1,$2,$3)",[run,job.fence,id]),
       held: async id => (await client.query("select control.held($1,$2,$3) as ok",[run,job.fence,id])).rows[0]?.ok === true,
     };
     try {

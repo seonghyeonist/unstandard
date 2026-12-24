@@ -114,3 +114,14 @@ jobs:
             fetch("http://127.0.0.1:8080/readyz", {signal: AbortSignal.timeout(5000)})
               .then(response => { if (response.status !== 204) process.exitCode = 1; })
               .catch(() => { process.exitCode = 1; });'
+      - name: Check standalone controller and product image boundaries
+        run: |
+          docker build -f ops/recovery/Controller.Dockerfile --build-arg RELEASE_SHA="$GITHUB_SHA" -t control-ci .
+          docker run --rm --network none control-ci sh -ec '
+            test ! -e server/start.mts && test ! -e db && test ! -e src
+            node -e "import(\"./ops/recovery/gateway.mjs\")"
+            node --check ops/recovery/ingress.mjs
+            test "$(cat revision)" = "$1"' -- "$GITHUB_SHA"
+          docker run --rm --network none b2c-product-ci sh -ec 'test ! -e ops && test ! -e scripts/control-client.mts'
+          docker build --build-arg APPROVED_PRODUCT=b2c-product-ci --build-arg PRODUCT_SHA="$GITHUB_SHA" -t wrapper-ci ops/rehearsal
+          docker run --rm --network none wrapper-ci sh -ec 'node --check runtime.mjs && test ! -e ops'
