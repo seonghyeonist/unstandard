@@ -1,5 +1,9 @@
 # Private Resend recovery rehearsal
 
+## V17 actual-send override
+
+The actual `--private-resend-recovery` path now requires the reviewed separate Render fixture image, owner-only private Shell, external durable SQL control ledger (never local file), dedicated `rehearsal@unstandard.app` sender, a verified-domain-only Sending Access key, exact run-derived onrender.com origin, and independently attested provider identity / revocation readiness. Follow [ops/rehearsal/mail-fixture.md](rehearsal/mail-fixture.md) and [ops/rehearsal/private-resend-shell.md](rehearsal/private-resend-shell.md). The original filesystem ledger section below is historical and synthetic-test-only; it cannot authorize a real send. Do not use public CI, onboarding sender, all-domain credential, production sender, or any existing key.
+
 The normal protected HTTPS fixture still uses a mock transport and checks expiry. It cannot send real mail. The private path is a separate, opt-in test with one synthetic purchase and at most one outbound recovery attempt. The synthetic purchase confirmation job is processed without delivery. Do not retry on an ambiguous send; reconcile provider and inbox evidence first.
 
 Before running, use a short-lived, isolated runner with a fresh migrated loopback PostgreSQL fixture and an approved HTTPS reverse proxy that can reach its loopback listener. Preserve the exact Origin, do not cache or log request headers/bodies, and arrange independent proxy/runner retirement. Do not use the public GitHub workflow or an ephemeral public tunnel. The per-run Basic access proof must reach the loopback handler; the provider sending key must not leave the process.

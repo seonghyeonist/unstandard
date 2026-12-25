@@ -16,12 +16,16 @@ fail() { printf '%s\n' "$1" >&2; exit 1; }
    ${B2C_PRIVATE_OBSERVER_RECEIPT_SHA256:-} =~ ^[a-f0-9]{64}$ &&
    ${B2C_PRIVATE_RECOVERY_CONFIRM:-} == single-recovery-email-to-approved-inbox &&
    ${B2C_PAYMENT_MODE:-} == sandbox &&
-   ${B2C_TEST_MAIL_FROM:-} == onboarding@resend.dev &&
+   ${B2C_TEST_MAIL_FROM:-} == rehearsal@unstandard.app &&
+   ${B2C_PRIVATE_RESEND_KEY_SCOPE:-} == verified-domain-sending-access &&
+   ${B2C_PRIVATE_RESEND_DOMAIN_ID:-} =~ ^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$ &&
+   ${NODE_TLS_REJECT_UNAUTHORIZED:-} != 0 &&
    ${GITHUB_SHA:-} =~ ^[a-f0-9]{40}$ &&
    ${B2C_PRIVATE_MAIL_RUN_ID:-} =~ ^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$ ]] ||
   fail "private_mail_shell_preflight_failed"
 expected_origin="https://unstandard-rehearsal-${B2C_PRIVATE_MAIL_RUN_ID//-/}.onrender.com"
-[[ ${B2C_ORIGIN:-} == "$expected_origin" && ${RENDER_EXTERNAL_URL:-} == "$expected_origin" ]] ||
+[[ ${B2C_ORIGIN:-} == "$expected_origin" && ${RENDER_EXTERNAL_URL:-} == "$expected_origin" &&
+   ${RENDER_EXTERNAL_HOSTNAME:-} == "${expected_origin#https://}" ]] ||
   fail "private_mail_origin_mismatch"
 [[ -n ${B2C_TEST_INBOX:-} && -f scripts/verify-protected-https.mts ]] || fail "private_mail_fixture_missing"
 for name in $(compgen -e); do

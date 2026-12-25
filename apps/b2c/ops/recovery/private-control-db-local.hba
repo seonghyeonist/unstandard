@@ -1,0 +1,4 @@
+# Bootstrap only, with listen_addresses='' and no remote connections.
+local all postgres peer
+local all all reject
+host all all all reject

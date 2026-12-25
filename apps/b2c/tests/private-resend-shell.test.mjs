@@ -15,7 +15,7 @@ const keyPrompt = "Paste the temporary Resend Sending Access key";
 const receiptPrompt = "paste its complete recovery URL";
 const fakeNode = `#!/usr/bin/env bash
 set -eu
-[[ ! -t 0 && "$B2C_TEST_RESEND_KEY" == re_DUMMY_SECRET_123 ]] || exit 81
+[[ ! -t 0 && "$B2C_TEST_RESEND_KEY" == re_DUMMY_SECRET_123 && "$B2C_TEST_MAIL_FROM" == rehearsal@unstandard.app ]] || exit 81
 printf '%s\\n' "SHOULD_NOT_LOG_$B2C_TEST_RESEND_KEY" >&2
 printf '%s\\n' "SHOULD_NOT_LOG_$B2C_TEST_RESEND_KEY"
 if [[ \${SIMULATE_FAIL:-} == 1 ]]; then exit 82; fi
@@ -44,9 +44,12 @@ async function terminal(overrides = {}) {
       B2C_PRIVATE_SHELL_CONFIRM: "owner-approved-provider-shell-dummy-verified",
       B2C_PRIVATE_OBSERVER_RECEIPT_SHA256: "b".repeat(64),
       B2C_PRIVATE_RECOVERY_CONFIRM: "single-recovery-email-to-approved-inbox",
-      B2C_PAYMENT_MODE: "sandbox", B2C_TEST_MAIL_FROM: "onboarding@resend.dev",
+      B2C_PAYMENT_MODE: "sandbox", B2C_TEST_MAIL_FROM: "rehearsal@unstandard.app",
+      B2C_PRIVATE_RESEND_KEY_SCOPE: "verified-domain-sending-access",
+      B2C_PRIVATE_RESEND_DOMAIN_ID: "22222222-2222-4222-8222-222222222222",
       B2C_TEST_INBOX: "approved@example.test", GITHUB_SHA: "a".repeat(40),
       B2C_PRIVATE_MAIL_RUN_ID: run, B2C_ORIGIN: origin, RENDER_EXTERNAL_URL: origin,
+      RENDER_EXTERNAL_HOSTNAME: new URL(origin).hostname,
       ...overrides,
     };
     const quote = "'" + wrapper.replaceAll("'", "'\\''") + "'";
@@ -83,7 +86,7 @@ async function terminal(overrides = {}) {
   }
 }
 
-test("private provider Shell uses hidden input and accepts only the fake child's signed-off receipt sequence", {skip: process.platform !== "linux"}, async () => {
+test("private provider Shell uses hidden input and accepts only the fake child's expected receipt sequence", {skip: process.platform !== "linux"}, async () => {
   const r = await terminal();
   assert.equal(r.code, 0);
   assert.ok(r.keySent && r.receiptSent);
@@ -99,6 +102,9 @@ test("private provider Shell fails before any key prompt without exact independe
     {B2C_PRIVATE_SHELL_CONFIRM: ""}, {B2C_PRIVATE_OBSERVER_RECEIPT_SHA256: ""},
     {B2C_PRIVATE_MAIL_LEDGER: "/tmp/forbidden"}, {RENDER_SERVICE_ID: "srv-other"},
     {B2C_POLAR_ACCESS_TOKEN: "dummy-forbidden"}, {B2C_MAIL_CONTROL_URL: ""},
+    {B2C_TEST_MAIL_FROM: "onboarding@resend.dev"}, {B2C_TEST_MAIL_FROM: "support@unstandard.app"},
+    {B2C_PRIVATE_RESEND_KEY_SCOPE: ""}, {B2C_PRIVATE_RESEND_DOMAIN_ID: "invalid"},
+    {NODE_TLS_REJECT_UNAUTHORIZED: "0"}, {RENDER_EXTERNAL_HOSTNAME: "wrong.example.test"},
   ]) {
     const r = await terminal(override);
     assert.equal(r.code, 1);

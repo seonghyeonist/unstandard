@@ -125,3 +125,31 @@ jobs:
           docker run --rm --network none b2c-product-ci sh -ec 'test ! -e ops && test ! -e scripts/control-client.mts'
           docker build --build-arg APPROVED_PRODUCT=b2c-product-ci --build-arg PRODUCT_SHA="$GITHUB_SHA" -t wrapper-ci ops/rehearsal
           docker run --rm --network none wrapper-ci sh -ec 'node --check runtime.mjs && test ! -e ops'
+
+  isolated-fixtures:
+    if: github.repository == 'seonghyeonist/unstandard' && github.ref == 'refs/heads/pivot/p7-p9-recovery' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: apps/b2c
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and smoke-test standalone synthetic mail fixture (network-none runtime)
+        run: B2C_MAIL_FIXTURE_SMOKE_CONFIRM=synthetic-network-none bash ops/rehearsal/mail-fixture-smoke.sh
+
+  private-control-fixture:
+    if: github.repository == 'seonghyeonist/unstandard' && github.ref == 'refs/heads/pivot/p7-p9-recovery' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: apps/b2c
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and smoke-test synthetic private PG17 control (network-none runtime)
+        run: UNSTANDARD_PRIVATE_CONTROL_SMOKE=synthetic-local-only bash tests/private-control-db-smoke.sh

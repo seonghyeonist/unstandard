@@ -13,6 +13,7 @@ services:
     healthCheckPath: /healthz
     dockerCommand: node entry.mjs web
     envVars:
+      - {key: B2C_BIND_HOST, value: "0.0.0.0"}
       - {key: B2C_PAYMENT_MODE, value: sandbox}
       - {key: B2C_AI_ENABLED, value: "false"}
       - {key: B2C_SANDBOX_CHECKOUT_PAUSED, value: "true"}
