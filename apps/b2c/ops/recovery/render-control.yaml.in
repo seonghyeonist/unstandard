@@ -39,3 +39,9 @@ services:
       - {key: CONTROL_URL, sync: false}
       - {key: SYNTHETIC_WORKSPACE, value: tea-dcm80n61egvs73dgg64g}
       - {key: SYNTHETIC_RENDER_KEY, sync: false}
+
+# Optional future paid private-CA pilot ONLY: configure CONTROL_TLS_MODE=render-private-ca-v1,
+# CONTROL_TLS_CA_FILE=/etc/secrets/control-ca.pem and CONTROL_TLS_CA_SHA256 (independently
+# pinned root CA fingerprint) on gateway and Cron individually, after verifying provider DNS.
+# Mount only the public root CA as control-ca.pem. Never set these in managed external mode.
+# No private database service is created by this template. See render-control.md.

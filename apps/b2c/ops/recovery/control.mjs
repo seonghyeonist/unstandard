@@ -1,4 +1,4 @@
-import {openControl} from "../../scripts/control-client.mts";
+import {controlTrustFromEnv,openControl} from "../../scripts/control-client.mts";
 import {renderAdapter,tick} from "./render-retirement.mjs";
 import {readFileSync} from "node:fs";
 
@@ -25,7 +25,7 @@ try {
   if (action === "tick" && (env.SYNTHETIC_WORKSPACE !== "tea-dcm80n61egvs73dgg64g" ||
       !env.SYNTHETIC_RENDER_KEY || !/^[a-f0-9]{40}$/.test(env.CONTROL_REVISION) ||
       readFileSync("/app/revision","utf8") !== env.CONTROL_REVISION)) throw Error();
-  client = await openControl(env.CONTROL_URL,env.CONTROL_HOST,"v12_"+role);
+  client = await openControl(env.CONTROL_URL,env.CONTROL_HOST,"v12_"+role,controlTrustFromEnv(env));
   if (action === "tick") {
     const failures = await tick(client,job => renderAdapter(job,env.SYNTHETIC_WORKSPACE,env.SYNTHETIC_RENDER_KEY),
       signal => console.error(signal));

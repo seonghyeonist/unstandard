@@ -1,16 +1,91 @@
 import pg from "pg";
+import {X509Certificate} from "node:crypto";
+import {lookup} from "node:dns/promises";
+import {readFileSync} from "node:fs";
+import {isIPv4} from "node:net";
+import {checkServerIdentity, type PeerCertificate} from "node:tls";
+
+const privateMode = "render-private-ca-v1";
+const privateCaFile = "/etc/secrets/control-ca.pem";
+const privateHost = /^unstandard-control-db-[0-9a-f]{8,32}-[a-z0-9]{4,12}$/;
+const digest = /^[0-9a-f]{64}$/;
+type PrivateTrust = {mode: typeof privateMode; caFile: string; caSha256: string};
+type Address = {address: string; family: number};
+
+export function controlTrustFromEnv(env: NodeJS.ProcessEnv, prefix = "CONTROL_"): PrivateTrust | undefined {
+  const mode = env[prefix + "TLS_MODE"];
+  const ca = env[prefix + "TLS_CA_FILE"];
+  const fingerprint = env[prefix + "TLS_CA_SHA256"];
+  if (mode === undefined && ca === undefined && fingerprint === undefined) return undefined;
+  // Never infer private mode from the hostname, trust a CA from the server, or
+  // silently fall back to external-system trust when private config is incomplete.
+  if (mode !== privateMode || ca !== privateCaFile || !digest.test(fingerprint ?? "") ||
+      env.RENDER !== "true" || !/^(srv|crn)-[a-z0-9]+$/.test(env.RENDER_SERVICE_ID ?? "") ||
+      env.NODE_TLS_REJECT_UNAUTHORIZED === "0") throw Error("control_private_trust_invalid");
+  return {mode, caFile: ca, caSha256: fingerprint!};
+}
+
+function rfc1918(address: string) {
+  if (!isIPv4(address)) return false;
+  const [a,b] = address.split(".").map(Number);
+  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
+
+// The short, provider-assigned host and CA fingerprint are independently copied
+// from the reviewed pilot manifest. The file contains exactly one PUBLIC root CA.
+// Resolve once, reject non-private/mixed DNS, then dial that IP with the original
+// hostname as SNI and exact DNS SAN check. No DNS re-resolution or TOFU.
+export async function privateControlEndpoint(host: string, trust: PrivateTrust,
+    resolve: (host: string) => Promise<Address[]> = name => lookup(name, {all: true}),
+    read: (file: string) => string = file => readFileSync(file, "utf8"),
+    now = Date.now()) {
+  if (!privateHost.test(host) || host.length > 63 || trust.mode !== privateMode ||
+      trust.caFile !== privateCaFile || !digest.test(trust.caSha256))
+    throw Error("control_private_trust_invalid");
+  const pem = read(trust.caFile).trim();
+  if (pem.length > 8192 || !/^-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+\r?\n-----END CERTIFICATE-----$/.test(pem))
+    throw Error("control_private_ca_invalid");
+  const ca = new X509Certificate(pem);
+  if (!ca.ca || !ca.checkIssued(ca) || !ca.verify(ca.publicKey) ||
+      !(ca.validFromDate.getTime() <= now && now < ca.validToDate.getTime()) ||
+      ca.fingerprint256.replaceAll(":", "").toLowerCase() !== trust.caSha256)
+    throw Error("control_private_ca_invalid");
+  const addresses = await resolve(host);
+  if (!addresses.length || addresses.some(a => a.family !== 4 || !rfc1918(a.address)) ||
+      new Set(addresses.map(a => a.address)).size !== 1) throw Error("control_private_dns_invalid");
+  return {
+    host: addresses[0].address,
+    ssl: {
+      ca: pem,
+      rejectUnauthorized: true,
+      servername: host,
+      checkServerIdentity: (_servername: string, cert: PeerCertificate) => {
+        // Node's normal validation also permits CN fallback/wildcards; the
+        // synthetic certificate must explicitly contain this exact DNS SAN.
+        if (!cert.subjectaltname?.split(", ").includes("DNS:" + host))
+          return Error("control_private_certificate_identity");
+        return checkServerIdentity(host, cert);
+      },
+    },
+  };
+}
 
 // No URI options (especially sslmode/host overrides) or implicit owner logins.
-export async function openControl(uri: string, host: string, role: string) {
-  const url = new URL(uri);
+export async function openControl(uri: string, host: string, role: string, trust?: PrivateTrust) {
+  let url: URL;
+  try { url = new URL(uri); } catch { throw Error("control_target_invalid"); }
   if (url.protocol !== "postgresql:" || url.pathname !== "/unstandard_control" || url.search || url.hash ||
-      !url.password || !url.username || url.hostname !== host || !/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(host) ||
-      !host.endsWith(".render.com") || (url.port && url.port !== "5432") ||
+      !url.password || !url.username || url.hostname !== host ||
+      (!trust && (!/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(host) || !host.endsWith(".render.com"))) ||
+      (url.port && url.port !== "5432") ||
       !/^v12_(planner|approver|runner|observer|mail|gateway)$/.test(role)) throw Error("control_target_invalid");
   // Use the exact parsed fields. Do not reparse the URI with a second parser.
   if (!/^[a-z][a-z0-9_]{0,62}$/.test(url.username)) throw Error("control_target_invalid");
-  const client = new pg.Client({host, port: 5432, database: "unstandard_control", user: url.username,
-    password: decodeURIComponent(url.password), ssl: {rejectUnauthorized: true, servername: host},
+  const endpoint = trust ? await privateControlEndpoint(host, trust) : {
+    host, ssl: {rejectUnauthorized: true, servername: host},
+  };
+  const client = new pg.Client({...endpoint, port: 5432, database: "unstandard_control", user: url.username,
+    password: decodeURIComponent(url.password),
     connectionTimeoutMillis: 5000, statement_timeout: 8000, query_timeout: 10000});
   client.on("error", () => { void client.end().catch(() => {}); });
   try {

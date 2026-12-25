@@ -2,7 +2,7 @@
 // may forward requests here. No provider key or product database is needed.
 import {createPrivateKey,createPublicKey} from "node:crypto";
 import {createServer} from "node:http";
-import {openControl} from "../../scripts/control-client.mts";
+import {controlTrustFromEnv,openControl} from "../../scripts/control-client.mts";
 import {authorize} from "./pg-authority.mjs";
 
 export function gateway(env, connect=openControl) {
@@ -15,7 +15,7 @@ export function gateway(env, connect=openControl) {
   const trusted=createPublicKey(env.CONTROL_VERIFY_KEY);
   if (signing.asymmetricKeyType!=="ed25519" || !createPublicKey(signing).equals(trusted))
     throw Error("invalid_control_keys");
-  const host=new URL(origin).host;
+  const host=new URL(origin).host, trust=controlTrustFromEnv(env);
   return createServer({requestTimeout:15000,headersTimeout:10000},async(req,res)=>{
     res.setHeader("Cache-Control","no-store");
     let client;
@@ -35,7 +35,7 @@ export function gateway(env, connect=openControl) {
       }
       const request=new Request(origin+req.url,{method:req.method,
         headers:{authorization:req.headers.authorization},body:size?Buffer.concat(chunks):undefined});
-      client=await connect(env.CONTROL_URL,env.CONTROL_HOST,"v12_gateway");
+      client=await connect(env.CONTROL_URL,env.CONTROL_HOST,"v12_gateway",trust);
       const reply=await authorize(client,env,request,signing,trusted);
       res.writeHead(reply.status,{"Content-Type":"application/json"}).end(await reply.text());
     } catch { res.writeHead(503).end(); }
