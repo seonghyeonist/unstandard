@@ -109,6 +109,25 @@ probe_status() {
   else printf transport_failure
   fi
 }
+# Do not print provider text, account metadata or headers in public logs.
+diagnose_list_failure() {
+  local reason control
+  reason=$(jq -rs '
+    if length != 1 then "unknown"
+    else (.[0].message // "" | ascii_downcase) as $m |
+      if $m | test("github app|integration|installation|server.to.server") then "app_token"
+      elif $m | test("oauth|personal access token|user token|user.to.server") then "user_token"
+      elif $m | test("visibility") then "visibility"
+      elif $m | test("package.type") then "package_type"
+      elif $m | test("permission|scope|forbidden|access denied") then "permission"
+      elif $m | test("version") then "api_version"
+      elif $m | test("unsupported|not supported") then "unsupported"
+      else "unknown" end
+    end' "$body" 2>/dev/null) || reason=unknown
+  # A control request without the visibility filter never authorizes publishing.
+  control=$(probe_status "$1?package_type=container&per_page=1")
+  printf 'ghcr_diagnostic endpoint=%s failure=%s unfiltered_http=%s\n' "$2" "$reason" "$control"
+}
 absence_preflight() {
   local base endpoint exact list schema read_available=0 invalid=0 existing=0
   for base in "${bases[@]}"; do
@@ -124,6 +143,9 @@ absence_preflight() {
     # status. Reservation/publish retain the original exact-404 gating.
     if [[ $mode == diagnostic || $exact == 404 ]]; then
       list=$(probe_status "$base?package_type=container&visibility=private&per_page=1")
+      if [[ $mode == diagnostic && $list == 400 ]]; then
+        diagnose_list_failure "$base" "$endpoint"
+      fi
       schema=not_applicable
       if [[ $list == 200 ]]; then
         schema=$(list_schema)
