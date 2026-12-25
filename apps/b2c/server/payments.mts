@@ -84,6 +84,7 @@ export function createPayments(db: Database, provider: PaymentProvider, key: str
   }
 
   async function createOrder(requestKey: string, owner: string, locale: Locale) {
+    if (provider.checkoutEnabled === false) throw new PaymentError(503, "checkout_paused");
     const { order, shouldCreate } = await db.transaction(async (tx) => {
       const now = clock();
       const [inserted] = await tx.insert(orders).values({

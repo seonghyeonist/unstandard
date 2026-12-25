@@ -118,9 +118,15 @@ export function neonAuthority({org, run, organizationKey, bindings}, request = f
       projects.push(...data.projects);
       if (data.pagination === undefined) return projects;
       const cursor = data.pagination?.cursor;
-      if (!data.projects.length || typeof cursor !== "string" || !cursor) {
-        throw Error("incomplete_neon_inventory");
+      const previous = params.get("cursor");
+      if (typeof cursor !== "string") throw Error("incomplete_neon_inventory");
+      // The official GET /projects contract includes the same cursor on the
+      // terminal empty page. A changed cursor or repeated nonempty page is unsafe.
+      if (!data.projects.length) {
+        if (cursor !== (previous ?? "")) throw Error("incomplete_neon_inventory");
+        return projects;
       }
+      if (!cursor || cursor === previous) throw Error("incomplete_neon_inventory");
       params.set("cursor", cursor);
     }
     throw Error("incomplete_neon_inventory");

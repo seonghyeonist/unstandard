@@ -90,8 +90,8 @@ export function createAppHandler(repository: Repository, origin: string, options
   return async (req: HttpRequest, res: HttpResponse) => {
     const path = req.url?.split("?", 1)[0] ?? "";
     try {
-      // No market is approved for admission in review mode. Preserve existing
-      // paid order claims, recovery and signed webhook processing.
+      // No commercial market is approved for admission. Keep protected
+      // sandbox review and existing order claims, recovery and signed webhooks.
       const review = reviewKey !== undefined && ["/merchant-review", "/", "/api/b2c/landing"].includes(path);
       if (reviewKey !== undefined && path !== polarWebhookPath) {
         if (!hasSandboxAccess(reviewKey, req.headers.authorization)) {
@@ -99,14 +99,18 @@ export function createAppHandler(repository: Repository, origin: string, options
           res.end();
           return;
         }
-        if (["/api/b2c/orders", "/api/b2c/me/invite", "/api/b2c/invites/claim",
-          "/api/b2c/invite", "/invite", "/api/b2c/invite-script"].includes(path)) {
-          return json(res, 403, {error: "enrollment_closed"});
-        }
+      }
+      if ((reviewKey !== undefined || options.live === true) &&
+          ["/api/b2c/orders", "/api/b2c/me/invite", "/api/b2c/invites/claim",
+            "/api/b2c/invite", "/invite", "/api/b2c/invite-script"].includes(path)) {
+        return json(res, 403, {error: "enrollment_closed"});
+      }
+      if (options.live === true && ["/", "/api/b2c/landing", "/index.html"].includes(path)) {
+        return json(res, 403, {error: "enrollment_closed"});
       }
       const page = path === "/api/b2c/checkout" ? "/checkout" : path === "/api/b2c/recover" ? "/recover" : path;
       if (servePersonalCard(req, res, path) || serveInvite(req, res, path) || servePair(req, res, path)) return;
-      if (options.payment && serveCheckout(req, res, page, options.live, options.checkoutPaused)) return;
+      if (options.payment && serveCheckout(req, res, page, options.live, options.live === true || options.checkoutPaused)) return;
       if ((review || path === "/help" || path === "/api/b2c/help") && (req.method === "GET" || req.method === "HEAD")) {
         const ko = new URLSearchParams(req.url?.split("?", 2)[1]).get("lang") === "ko";
         res.writeHead(200, {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",

@@ -43,6 +43,6 @@ Implementation references under apps/b2c — src/copy.mjs, server/support.mts, s
 ## 2026-12-22 · 심사 전 대조 항목
 
 - **연령** · 제안 문안 “구매자와 초대 상대 모두 거주지 기준 성인이어야 합니다. 미성년자를 초대하지 마세요.” / “Both the buyer and the invited guest must be adults where they live. Do not invite minors.” [Polar 허용 정책](https://polar.sh/legal/acceptable-use-policy)은 미성년자가 사용하는 서비스까지 다룬다. 무료 진입과 결제, 초대 수락, 직접 API 호출의 적용 범위 및 자격 확인 수단을 확정하고 양측 거절 사례를 검증하기 전에는 적격성을 주장하지 않는다. 이 문안은 내부 검토용이다.
-- **거래 지원** · [Polar 계약 §§6.2, 10](https://polar.sh/legal/master-services-terms)에 따라 Polar의 거래 지원 요청에 필요한 정보와 자료를 72시간 내 제공할 담당자와 대체 담당자를 지정한다. 소비자에게 고지할 환불 기한은 별도로 검토한다. 요청 접수와 전액 환불 완료를 구분한다.
+- **거래 지원** · [Polar 계정 심사 안내](https://polar.sh/docs/merchant-of-record/account-reviews)에 따라 Polar가 소비자 지원 스레드에 참여를 요청하면 48시간 내 회신한다. [Polar 계약 §§6.2, 10](https://polar.sh/legal/master-services-terms)에 따른 거래 지원 정보·자료 제공은 72시간 내로 관리하며 담당자와 대체 담당자를 지정한다. 소비자에게 고지할 환불 기한은 별도로 검토한다. 요청 접수와 전액 환불 완료를 구분한다.
 - **초대 상대** · 구매 문의와 본인 정보 문의를 도움말에서 구분했다. 초대 상대에게 구매자 사서함이나 비공개 링크를 요구하지 않는다. 문의가 들어와도 신원과 처리 범위가 검증되기 전에는 내용을 공개하거나 삭제하지 않는다. 실제 지원 주소 인증과 수신·처리 시험은 별도 과제다.
 - **상품 페이지** · [공식 심사표](https://polar.sh/docs/merchant-of-record/review-checklist)에 맞는 공개 소개 페이지와 보호된 구매·복구 화면을 분리한다. 임시 HTTPS 점검 주소를 심사에 제출하지 않는다.

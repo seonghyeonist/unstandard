@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { loadPaymentConfig, loadRuntimePaymentConfig } from "../server/payment-config.mts";
 import { hostedCheckout } from "../server/polar-provider.mts";
 import { InvalidWebhook } from "../server/payment-provider.mts";
+import { createPayments, PaymentError } from "../server/payments.mts";
+import type { Database } from "../db/client.mts";
 
 const org = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
 const product = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
@@ -29,6 +31,8 @@ test("live checkout and returning URL stay off while stale events are rejected",
   assert.equal(provider.mode, "live");
   assert.equal(provider.checkoutEnabled, false);
   assert.equal(loadRuntimePaymentConfig({...env, B2C_LIVE_CHECKOUT: "enabled"}).provider.checkoutEnabled, false);
+  assert.equal(loadRuntimePaymentConfig({...env, B2C_LIVE_CHECKOUT: "enabled",
+    B2C_LIVE_CHECKOUT_CONFIRM: org + ":" + product}).provider.checkoutEnabled, false);
   await assert.rejects(provider.createTransaction({id: org, createdAt: new Date()}), /checkout_paused/);
   await assert.rejects(provider.checkoutUrl(org), /checkout_paused/);
   await assert.rejects(provider.verifyWebhook("{}", {"webhook-timestamp": "1000000000"}), InvalidWebhook);
@@ -73,4 +77,14 @@ test("mock catalog and reconciliation bind organization, amount, currency and re
   assert.equal((await provider.getAdjustments("c"))[0].type, "partial");
   refund.tax_amount++;
   assert.equal((await provider.getAdjustments("c"))[0].type, "full");
+});
+
+test("paused checkout creates no order even when calling the payment layer directly", async () => {
+  const {provider, tokenKey, origin} = loadRuntimePaymentConfig(env);
+  let accesses = 0;
+  const db = new Proxy({} as Database, {get() { accesses++; throw Error("unexpected_database_access"); }});
+  const payments = createPayments(db, provider, tokenKey, origin);
+  await assert.rejects(payments.createOrder("request-fixture", "owner-fixture", "en"),
+    (err: unknown) => err instanceof PaymentError && err.status === 503 && err.code === "checkout_paused");
+  assert.equal(accesses, 0);
 });

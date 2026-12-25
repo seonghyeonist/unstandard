@@ -51,8 +51,9 @@ export function loadRuntimePaymentConfig(env: NodeJS.ProcessEnv = process.env, l
   }
   const organizationId = env.B2C_LIVE_POLAR_ORGANIZATION_ID ?? "";
   const productId = env.B2C_LIVE_POLAR_PRODUCT_ID ?? "";
-  const enabled = env.B2C_LIVE_CHECKOUT === "enabled" &&
-    env.B2C_LIVE_CHECKOUT_CONFIRM === organizationId + ":" + productId;
+  // Commercial admission, age assurance, and support have not been approved.
+  // Keep settlement, reconciliation and recovery available; legacy flags cannot open sales.
+  const enabled = false;
   const provider = new PolarLiveProvider({
     accessToken: env.B2C_LIVE_POLAR_ACCESS_TOKEN ?? "",
     organizationId, productId,

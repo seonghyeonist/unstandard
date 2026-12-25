@@ -57,3 +57,40 @@ test("review excludes direct enrollment and retains payment claim, recovery and 
   for (const path of kept) assert.equal((await call(path, "POST", !path.endsWith("/polar"))).code, 418);
   assert.deepEqual(routes, kept);
 });
+
+test("unapproved live runtime closes new entry and keeps existing rights", async () => {
+  const routes: string[] = [];
+  const app = createAppHandler({} as Repository, "https://fixture.example.test", {
+    live: true, checkoutPaused: false,
+    payment: async (_req, res, path) => {
+      routes.push(path); res.writeHead(418, {}); res.end(); return true;
+    },
+  });
+  async function call(url: string, method = "POST") {
+    let code = 0, body = "";
+    await app({method, url, socket: {}, headers: {origin: "https://fixture.example.test"},
+      iterator() {throw Error("unexpected body read");}},
+      {headersSent: false, setHeader() {}, writeHead(status) {code = status;},
+        end(value) {body = String(value ?? "");}});
+    return {code, body};
+  }
+  for (const path of ["/", "/api/b2c/landing", "/index.html", "/api/b2c/orders",
+    "/api/b2c/me/invite", "/api/b2c/invites/claim", "/invite", "/api/b2c/invite",
+    "/api/b2c/invite-script"]) {
+    for (const method of ["GET", "POST"]) {
+      const result = await call(path + "?adult=true&country=KR", method);
+      assert.equal(result.code, 403);
+      assert.deepEqual(JSON.parse(result.body), {error: "enrollment_closed"});
+    }
+  }
+  assert.deepEqual(routes, []);
+  const checkout = await call("/checkout", "GET");
+  assert.equal(checkout.code, 200);
+  assert.match(checkout.body, /<button id="buy" data-live="true" disabled>/);
+  for (const path of ["/api/b2c/orders/claim", "/api/b2c/recovery/claim", "/api/b2c/webhooks/polar"]) {
+    assert.equal((await call(path)).code, 418);
+  }
+  assert.deepEqual(routes, ["/api/b2c/orders/claim", "/api/b2c/recovery/claim", "/api/b2c/webhooks/polar"]);
+  assert.equal((await call("/recover", "GET")).code, 200);
+  assert.equal((await call("/help", "GET")).code, 200);
+});

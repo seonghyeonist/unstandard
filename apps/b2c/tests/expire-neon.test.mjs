@@ -165,7 +165,7 @@ test("private finish preserves the emergency deadline across early failures", as
 test("a singleton Neon cursor requires a complete empty tail in both inventories", async () => {
   const cursor = "2026-12-12T01:02:03.456789+00:00";
   for (const tail of [{projects: []}, {projects: [p]}, {projects: [], unavailable: ["x"]},
-    {projects: [], pagination: {cursor}}, {projects: [], pagination: {}}]) {
+    {projects: [], pagination: {cursor}}, {projects: [], pagination: {cursor: "other"}}, {projects: [], pagination: {}}]) {
     const calls = [];
     const adapter = neonAuthority({org, run, organizationKey: "fixture"}, async url => {
       const info = identity(url);
@@ -176,7 +176,7 @@ test("a singleton Neon cursor requires a complete empty tail in both inventories
       if (params.get("recoverable") === "false") return Response.json({projects: []});
       return Response.json(params.has("cursor") ? tail : {projects: [p], pagination: {cursor}});
     });
-    if (Object.keys(tail).length === 1 && !tail.projects.length) {
+    if (!tail.projects.length && (Object.keys(tail).length === 1 || tail.pagination?.cursor === cursor)) {
       assert.deepEqual(await adapter.inventory(), list([], [p]));
     } else {
       await assert.rejects(adapter.inventory(), /neon_inventory/);
@@ -278,4 +278,21 @@ test("late recovery remains possible but never counts as on time", async t => {
   assert.equal(state.get("result").state, "recoverable");
   assert.equal(state.get("result").within24h, false);
   assert.equal(state.has("alarm"), false);
+});
+
+test("empty cursor inventories cannot attest retirement or authorize a delete", async () => {
+  for (const cursor of ["", "unexpected"]) {
+    let deletes = 0;
+    const adapter = neonAuthority({org, run, organizationKey: "fixture"}, async (url, options) => {
+      if (options.method === "DELETE") {deletes++; throw Error("unexpected delete");}
+      return identity(url) ?? Response.json({projects: [], pagination: {cursor}});
+    });
+    if (cursor === "") {
+      assert.deepEqual(await adapter.inventory(), list());
+      await assert.rejects(expireNeon(lease, adapter, clock), /neon_retirement_unverified/);
+    } else {
+      await assert.rejects(adapter.inventory(), /incomplete_neon_inventory/);
+    }
+    assert.equal(deletes, 0);
+  }
 });
