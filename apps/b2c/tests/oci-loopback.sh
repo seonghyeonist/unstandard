@@ -7,13 +7,14 @@ umask 077
 unset DOCKER_HOST DOCKER_CONTEXT DOCKER_AUTH_CONFIG
 work=$(mktemp -d "$RUNNER_TEMP/oci-test.XXXXXXXX")
 export DOCKER_CONFIG="$work/client"
-mkdir "$DOCKER_CONFIG" "$work/auth" "$work/context"
+mkdir "$DOCKER_CONFIG" "$work/auth"
 server=oci-test-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT
 ref=127.0.0.1:5119/fixture:synthetic
 owned=0
 cleanup() {
   local failed=0
   if (( owned )); then docker rm -fv "$server" >/dev/null || failed=1; fi
+  if [[ -n ${digest:-} ]]; then docker image rm -f "$digest" >/dev/null 2>&1 || :; fi
   docker image rm -f "$ref" >/dev/null 2>&1 || :
   rm -rf "$work"
   [[ ! -e $work && $failed == 0 ]] || return 1
@@ -44,19 +45,33 @@ owned=1
 ready
 echo 'anonymous GET rejected 401'
 printf '%s' "$password" | docker login 127.0.0.1:5119 -u fixture --password-stdin >/dev/null
-unset password
-cd "$work/context"
-printf '%s\n' "$GITHUB_SHA" > marker
-printf 'FROM scratch\nCOPY marker /marker\n' > Dockerfile
-docker build -qt "$ref" .
+# Only the repository's public, secret-free product build on loopback.
+[[ $GITHUB_SHA == "$(git rev-parse HEAD)" ]]
+docker build -qt "$ref" --label "org.opencontainers.image.revision=$GITHUB_SHA" apps/b2c
 before=$(docker image inspect "$ref" --format '{{.Id}}')
 docker push "$ref"
 digest=$(docker image inspect "$ref" --format '{{index .RepoDigests 0}}')
 [[ $digest =~ ^127\.0\.0\.1:5119/fixture@sha256:[0-9a-f]{64}$ ]]
 docker image rm "$ref" >/dev/null
+docker logout 127.0.0.1:5119 >/dev/null
+export DOCKER_CONFIG="$work/reader"
+mkdir "$DOCKER_CONFIG"
+make_auth "$(openssl rand -hex 32)"
+docker restart "$server" >/dev/null
+ready
+if printf '%s' "$password" | docker login 127.0.0.1:5119 -u fixture --password-stdin >"$work/revoked-login" 2>&1; then exit 1; fi
+grep -Eiq 'unauthorized|authentication required|401|denied' "$work/revoked-login"
+unset password
+reader=$(openssl rand -hex 32)
+make_auth "$reader"
+docker restart "$server" >/dev/null
+ready
+printf '%s' "$reader" | docker login 127.0.0.1:5119 -u fixture --password-stdin >/dev/null
+unset reader
 docker pull "$digest"
 [[ $(docker image inspect "$digest" --format '{{.Id}}') == "$before" ]]
-echo 'authenticated digest pull verified'
+docker run --rm --network none "$digest" sh -ec 'test ! -e ops && test ! -e .env && test "$(id -u)" != 0 && node --check server/start.mts'
+echo 'publisher revoked, fresh login and product digest pull verified'
 docker image rm "$digest" >/dev/null
 make_auth "$(openssl rand -hex 32)"
 docker restart "$server" >/dev/null

@@ -36,12 +36,13 @@ cleanup_local() {
 }
 trap cleanup_local EXIT
 api() {
-  local method=$1 path=$2
+  local method=$1 path=$2 version=2026-03-10
+  if [[ $mode == diagnostic && ${3:-} == legacy ]]; then version=2022-11-28; fi
   [[ $path == /* && $path != //* && $path != *'..'* ]] || return 1
   [[ $mode != diagnostic || $method == GET ]] || return 1
   curl --silent --show-error --proto '=https' --max-time 20 \
     -o "$body" -w '%{http_code}' -X "$method" \
-    -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2026-03-10' \
+    -H 'Accept: application/vnd.github+json' -H "X-GitHub-Api-Version: $version" \
     -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com$path" 2>/dev/null
 }
 phase=identity
@@ -111,11 +112,15 @@ probe_status() {
 }
 # Do not print provider text, account metadata or headers in public logs.
 diagnose_list_failure() {
-  local reason control
+  local reason control legacy
   reason=$(jq -rs '
     if length != 1 then "unknown"
-    else (.[0].message // "" | ascii_downcase) as $m |
-      if $m | test("github app|integration|installation|server.to.server") then "app_token"
+    else ([.[0].message, .[0].error, .[0].errors] | tostring | ascii_downcase) as $m |
+      if $m | test("organization|org scope") then "organization"
+      elif $m | test("requires authentication|credentials|must authenticate|authentication required") then "authentication"
+      elif $m | test("namespace|package namespace") then "namespace"
+      elif $m | test("bad request|invalid request") then "bad_request"
+      elif $m | test("github app|integration|installation|server.to.server") then "app_token"
       elif $m | test("oauth|personal access token|user token|user.to.server") then "user_token"
       elif $m | test("visibility") then "visibility"
       elif $m | test("package.type") then "package_type"
@@ -126,7 +131,9 @@ diagnose_list_failure() {
     end' "$body" 2>/dev/null) || reason=unknown
   # A control request without the visibility filter never authorizes publishing.
   control=$(probe_status "$1?package_type=container&per_page=1")
-  printf 'ghcr_diagnostic endpoint=%s failure=%s unfiltered_http=%s\n' "$2" "$reason" "$control"
+  legacy=$(api GET "$1?package_type=container&visibility=private&per_page=1" legacy) || legacy=000
+  [[ $legacy =~ ^[0-9]{3}$ ]] || legacy=000
+  printf 'ghcr_diagnostic endpoint=%s failure=%s unfiltered_http=%s legacy_http=%s\n' "$2" "$reason" "$control" "$legacy"
 }
 absence_preflight() {
   local base endpoint exact list schema read_available=0 invalid=0 existing=0
