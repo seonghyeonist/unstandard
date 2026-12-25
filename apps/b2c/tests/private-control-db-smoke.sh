@@ -17,10 +17,12 @@ image="unstandard-private-control-smoke:$run"
 work=$(mktemp -d "${RUNNER_TEMP:-/tmp}/unstandard-private-db.XXXXXXXX")
 mkdir "$work/state" "$work/issuer" "$work/secrets"
 pg_ref=
+phase=prepare
 cleanup() {
   local rc=$? bad=0
   trap - EXIT INT TERM
   set +e
+  if (( rc )); then printf 'private_control_db_smoke_failed phase=%s rc=%s\n' "$phase" "$rc" >&2; fi
   for name in "$boot" "$active"; do
     if docker container inspect "$name" >/dev/null 2>&1; then
       docker rm -f "$name" >/dev/null || bad=1
@@ -59,12 +61,15 @@ resolve_official() {
   [[ $digest =~ @(sha256:[a-f0-9]{64})$ ]]
   printf '%s@%s' "$tag" "${BASH_REMATCH[1]}"
 }
+phase=pull_official_bases
 node_ref=$(resolve_official node:24.22.3-bookworm-slim node)
 pg_ref=$(resolve_official postgres:17-bookworm postgres)
+phase=build_image
 docker build --pull=false -f ops/recovery/PrivateControlDb.Dockerfile \
   --build-arg APPROVED_NODE="$node_ref" --build-arg APPROVED_PG17="$pg_ref" \
   --build-arg RELEASE_SHA="$revision" -t "$image" .
 
+phase=generate_dummy_certificates
 # Only local generated test credentials. The CA key is outside the secret
 # mount. Actual server leaf lifetime is 24h; approved pilot deadline is 23.5h.
 openssl req -x509 -newkey rsa:2048 -nodes -keyout "$work/issuer/ca.key" \
@@ -94,6 +99,7 @@ wait_cmd() {
   docker logs --tail 20 "$name" >&2 || true
   return 1
 }
+phase=bootstrap
 docker run --detach --name "$boot" "${common[@]}" -e CONTROL_DB_PHASE=bootstrap "$image" >/dev/null
 wait_cmd "$boot" node -e 'const s=require("node:net").connect(5432,"127.0.0.1");s.setTimeout(500,()=>process.exit(1));s.once("connect",()=>{s.destroy();process.exit(0)});s.once("error",()=>process.exit(1))'
 docker exec "$boot" sh -ec 'test ! -e /var/lib/postgresql/data/control-pg17 && test ! -e /var/lib/postgresql/data/.unstandard-control-intent'
@@ -123,7 +129,15 @@ pg() {
 assert_roles() {
   [[ $(pg -c "select count(*)=6 and bool_and(not rolcanlogin and rolpassword is null) from pg_authid where rolname in ('synthetic_planner','synthetic_approver','synthetic_runner','synthetic_observer','synthetic_mail','synthetic_gateway')") == t ]]
 }
+phase=activate_first
 start_active
+phase=verify_mount_permissions
+[[ $(docker exec "$active" stat -c '%U:%G:%a' /var/lib/postgresql/data) == root:postgres:710 ]]
+[[ $(docker exec "$active" stat -c '%U:%G:%a' /var/lib/postgresql/data/control-pg17) == postgres:postgres:700 ]]
+for marker in .unstandard-control-intent .unstandard-control-ready; do
+  [[ $(docker exec "$active" stat -c '%u:%a' "/var/lib/postgresql/data/$marker") == 0:600 ]]
+done
+phase=verify_pg_config
 [[ $(pg -c "select current_setting('server_version_num')::int between 170000 and 179999 and current_setting('ssl')='on' and current_setting('listen_addresses')='0.0.0.0' and current_setting('password_encryption')='scram-sha-256' and to_regclass('control.jobs') is not null") == t ]]
 [[ $(pg -c "select count(error)=0 from pg_hba_file_rules") == t ]]
 assert_roles
@@ -139,6 +153,7 @@ expect_hba_reject() {
   grep -q 'pg_hba.conf rejects connection' <<<"$output"
   if [[ $mode == verify-full ]]; then grep -q 'SSL encryption' <<<"$output"; fi
 }
+phase=verify_hba_and_tls
 expect_hba_reject synthetic_planner disable
 expect_hba_reject synthetic_planner verify-full
 expect_hba_reject postgres verify-full
@@ -146,11 +161,14 @@ echo "private_control_db_pg17_tls_no_tcp_admin_or_plaintext_confirmed"
 
 # Create one synthetic, unarmed reservation. No provider IDs are contacted.
 # The same external identity must reopen the existing persistent ledger.
+phase=reserve_synthetic_row
 pg -c "select control.reserve('00000000-0000-4000-8000-000000000001', repeat('a',64)::control.digest, 'service', 'tea-dcm80n61egvs73dgg64g', '00000000-0000-4000-8000-000000000002', 'evm-dcn0ubcipgvc73au2rn0')" >/dev/null
 [[ $(pg -c "select count(*)=1 and bool_and(state='RESERVED') from control.jobs") == t ]]
+phase=restart_same_bind_mount
 docker stop --time 20 "$active" >/dev/null
 docker rm "$active" >/dev/null
 start_active
+phase=verify_persistence
 [[ $(pg -c "select count(*)=1 and bool_and(state='RESERVED') from control.jobs") == t ]]
 assert_roles
 echo "private_control_db_recreated_container_preserved_synthetic_ledger_confirmed"
