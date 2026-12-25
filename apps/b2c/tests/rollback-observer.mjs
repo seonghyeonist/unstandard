@@ -49,10 +49,19 @@ async function run() {
     const id = randomUUID();
     const row = orderId => ({id, orderId, priceId: provider.priceId, quantity: 1,
       currency: "USD", unitSubtotal: "899", status: "draft", paidAt: null, customerId: null});
-    Object.assign(provider, {validateCatalog: async () => {}, createTransaction: async order => row(order.id)});
-    const pay = createPayments(db, provider, tokenKey, origin);
+    // Seed a pre-pause purchase with a standalone, network-free double.
+    // Never mutate or enable the app's paused Sandbox provider.
+    requireOk(provider.mode === "sandbox" && provider.checkoutEnabled === false);
+    const seedProvider = {
+      mode: provider.mode, priceId: provider.priceId,
+      validateCatalog: async () => {},
+      createTransaction: async order => row(order.id),
+    };
+    const pay = createPayments(db, seedProvider, tokenKey, origin);
     const token = purchaseToken();
+    phase = "seed_order";
     const order = await pay.createOrder(randomUUID(), digestToken(token), "ko");
+    phase = "seed_settlement";
     await pay.ingest({id: randomUUID(), type: "transaction.completed", occurredAt: new Date(),
       payment: {...row(order.id), status: "completed", paidAt: new Date(), customerId: randomUUID(),
         settlementEmail: "fixture@example.invalid"}});
