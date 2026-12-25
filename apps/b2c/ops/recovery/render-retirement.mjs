@@ -94,7 +94,7 @@ export async function reconcile(job, provider, guard, wait = sleep) {
 
 export async function tick(client, makeAdapter, alert, wait = sleep) {
   const due = await client.query(`select run from control.jobs where state in ('ARMED','CREATED','RETIRING')
-    and (next_try<=clock_timestamp() or reserved_at+interval '24 hours'<=clock_timestamp())
+    and (next_try<=clock_timestamp() or control.effective_retirement_deadline(reserved_at)<=clock_timestamp())
     order by next_try`);
   let failed = 0;
   for (const {run} of due.rows) {

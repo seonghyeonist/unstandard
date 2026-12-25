@@ -29,6 +29,46 @@ CREATE TABLE jobs (
         (kind<>'neon' AND owner_id ~ '^tea-[a-z0-9]{8,50}$' AND encode(sha256(convert_to(owner_id,'UTF8')),'hex') <> 'b2516bae86f34b64b6181e62495bc8311b01506a4e06ad46a90d0dd1abf48516')),
  CHECK ((target IS NULL)=(created_at IS NULL))
 );
+-- Optional only for the disposable loopback generic CI fixture. Every actual
+-- provider control cluster binds exactly one immutable outer deadline before
+-- service activation or issuing role credentials. No worker can modify it.
+CREATE TABLE bootstrap_policy (
+ singleton boolean PRIMARY KEY CHECK(singleton),
+ outer_deadline timestamptz NOT NULL,
+ bound_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ CHECK(outer_deadline>bound_at+interval '2 hours' AND outer_deadline<=bound_at+interval '24 hours')
+);
+CREATE FUNCTION protect_bootstrap_policy() RETURNS trigger LANGUAGE plpgsql
+ SET search_path=pg_catalog,control,pg_temp AS $$
+BEGIN
+ IF TG_OP<>'INSERT' THEN RAISE EXCEPTION 'outer deadline immutable'; END IF;
+ IF EXISTS(SELECT 1 FROM bootstrap_policy) OR EXISTS(SELECT 1 FROM jobs) OR
+    NEW.outer_deadline<=clock_timestamp()+interval '2 hours' OR
+    NEW.outer_deadline>clock_timestamp()+interval '24 hours' THEN
+   RAISE EXCEPTION 'outer deadline not bindable';
+ END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER bootstrap_policy_row BEFORE INSERT OR UPDATE OR DELETE ON bootstrap_policy
+ FOR EACH ROW EXECUTE FUNCTION protect_bootstrap_policy();
+CREATE TRIGGER bootstrap_policy_truncate BEFORE TRUNCATE ON bootstrap_policy
+ FOR EACH STATEMENT EXECUTE FUNCTION protect_bootstrap_policy();
+CREATE FUNCTION bound_outer_deadline() RETURNS timestamptz LANGUAGE sql STABLE
+ SECURITY DEFINER SET search_path=pg_catalog,control,pg_temp AS $$
+ SELECT outer_deadline FROM bootstrap_policy WHERE singleton
+$$;
+CREATE FUNCTION effective_retirement_deadline(r timestamptz) RETURNS timestamptz LANGUAGE sql STABLE
+ SECURITY DEFINER SET search_path=pg_catalog,control,pg_temp AS $$
+ SELECT least(r+interval '24 hours',bound_outer_deadline()-interval '2 hours')
+$$;
+CREATE FUNCTION first_retirement_at(r timestamptz) RETURNS timestamptz LANGUAGE sql STABLE
+ SECURITY DEFINER SET search_path=pg_catalog,control,pg_temp AS $$
+ SELECT least(r+interval '20 hours',effective_retirement_deadline(r)-interval '4 hours')
+$$;
+CREATE FUNCTION last_retirement_at(r timestamptz) RETURNS timestamptz LANGUAGE sql STABLE
+ SECURITY DEFINER SET search_path=pg_catalog,control,pg_temp AS $$
+ SELECT least(r+interval '1410 minutes',effective_retirement_deadline(r)-interval '30 minutes')
+$$;
 CREATE TABLE history (
  seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, run uuid REFERENCES jobs,
  at_time timestamptz NOT NULL DEFAULT clock_timestamp(), event text NOT NULL, fence bigint, proof digest
@@ -37,16 +77,21 @@ CREATE TABLE attempts(run uuid PRIMARY KEY REFERENCES jobs, scope digest UNIQUE 
  claimed_at timestamptz NOT NULL DEFAULT clock_timestamp());
 CREATE FUNCTION reserve(r uuid,s digest,k text,o text,l uuid,p text) RETURNS void LANGUAGE plpgsql
  SECURITY DEFINER SET search_path=pg_catalog,control,pg_temp AS $$
+DECLARE n timestamptz:=date_trunc('milliseconds',clock_timestamp());
 BEGIN
- INSERT INTO jobs(run,scope,kind,owner_id,lineage,parent_ref) VALUES(r,s,k,o,l,p);
+ -- Preserve a useful creation/operation window, full four-hour descendant
+ -- retirement sweep, and two-hour independent outer cleanup margin.
+ IF n+interval '30 minutes'>=first_retirement_at(n) THEN RAISE EXCEPTION 'outer cutoff too near'; END IF;
+ INSERT INTO jobs(run,scope,kind,owner_id,lineage,parent_ref,reserved_at) VALUES(r,s,k,o,l,p,n);
  INSERT INTO history(run,event) VALUES(r,'RESERVED');
 END $$;
 CREATE FUNCTION arm(r uuid,s digest,proof digest) RETURNS void LANGUAGE plpgsql
  SECURITY DEFINER SET search_path=pg_catalog,control,pg_temp AS $$
 BEGIN
- UPDATE jobs SET state='ARMED',armed_proof=proof,next_try=reserved_at+interval '20 hours'
+ UPDATE jobs SET state='ARMED',armed_proof=proof,next_try=first_retirement_at(reserved_at)
  WHERE run=r AND scope=s AND state='RESERVED' AND kind IN ('service','postgres') AND proof IS NOT NULL
- AND clock_timestamp()<reserved_at+interval '5 minutes';
+ AND clock_timestamp()<reserved_at+interval '5 minutes'
+ AND clock_timestamp()+interval '25 minutes'<first_retirement_at(reserved_at);
  IF NOT FOUND THEN RAISE EXCEPTION 'not armable'; END IF;
  INSERT INTO history(run,event,proof) VALUES(r,'ARMED',proof);
 END $$;
@@ -69,7 +114,7 @@ DECLARE n timestamptz;
 BEGIN
  -- Serialize against take_mail before inspecting an in-flight reservation.
  -- Ten minutes cover the eight-minute receipt reader plus HTTP and card checks.
- -- No grace period can override the original 20-hour deadline.
+ -- No grace period can override the effective first retirement sweep.
  PERFORM 1 FROM jobs WHERE run=r AND scope=s FOR UPDATE;
  n:=clock_timestamp();
  UPDATE jobs SET retirement_requested_at=n,
@@ -99,21 +144,23 @@ BEGIN
 END $$;
 CREATE FUNCTION claim(r uuid) RETURNS SETOF jobs LANGUAGE plpgsql
  SECURITY DEFINER SET search_path=pg_catalog,control,pg_temp AS $$
-DECLARE j jobs; n timestamptz; final_at timestamptz;
+DECLARE j jobs; n timestamptz; hard_at timestamptz; first_at timestamptz; last_at timestamptz; boundary timestamptz;
 BEGIN
  SELECT * INTO j FROM jobs WHERE run=r FOR UPDATE;
  n:=clock_timestamp();
  IF NOT FOUND OR j.state NOT IN ('ARMED','CREATED','RETIRING') THEN RETURN; END IF;
- IF n>=j.reserved_at+interval '24 hours' AND NOT EXISTS
+ hard_at:=effective_retirement_deadline(j.reserved_at);
+ first_at:=first_retirement_at(j.reserved_at);
+ last_at:=last_retirement_at(j.reserved_at);
+ IF n>=hard_at AND NOT EXISTS
  (SELECT 1 FROM history WHERE run=r AND event='BREACH') THEN
    INSERT INTO history(run,event,fence) VALUES(r,'BREACH',j.fence);
  END IF;
  IF j.next_try>n OR j.lease_until>n THEN RETURN; END IF;
- -- Early retries must not push the normal 20h or emergency 23h30 sweep back.
- final_at:=j.reserved_at+CASE WHEN n<j.reserved_at+interval '20 hours'
-   THEN interval '20 hours' ELSE interval '1410 minutes' END;
- UPDATE jobs SET state='RETIRING', fence=fence+1, lease_until=least(n+interval '4 minutes',CASE WHEN n<final_at THEN final_at END),
- next_try=least(n+interval '15 minutes',CASE WHEN n<final_at THEN final_at END)
+ -- Early retries must not push the effective normal, final or hard sweep back.
+ boundary:=CASE WHEN n<first_at THEN first_at WHEN n<last_at THEN last_at WHEN n<hard_at THEN hard_at END;
+ UPDATE jobs SET state='RETIRING', fence=fence+1, lease_until=least(n+interval '4 minutes',boundary),
+ next_try=least(n+interval '15 minutes',boundary)
  WHERE run=r RETURNING * INTO j;
  INSERT INTO history(run,event,fence) VALUES(r,'RETIRING',j.fence);
  RETURN NEXT j;
@@ -154,7 +201,7 @@ BEGIN
  IF NOT FOUND THEN RAISE EXCEPTION 'missing proof or stale round'; END IF;
  -- A delayed observer can finalize between ticks. Record the breach even then.
  INSERT INTO history(run,event,fence)
- SELECT r,'BREACH',f FROM jobs WHERE run=r AND clock_timestamp()>=reserved_at+interval '24 hours'
+ SELECT r,'BREACH',f FROM jobs WHERE run=r AND clock_timestamp()>=effective_retirement_deadline(reserved_at)
  AND NOT EXISTS (SELECT 1 FROM history WHERE run=r AND event='BREACH');
  INSERT INTO history(run,event,fence,proof) VALUES(r,'KEYS',f,keys_proof),(r,'BILLING',f,billing),(r,'VERIFIED',f,inventory);
 END $$;
@@ -164,6 +211,8 @@ CREATE TABLE locks(lineage uuid PRIMARY KEY, value jsonb NOT NULL);
 CREATE TABLE deletions(lineage uuid,tag text, generation bigint NOT NULL, PRIMARY KEY(lineage,tag));
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA control FROM public;
 REVOKE ALL ON ALL TABLES IN SCHEMA control FROM public;
+GRANT EXECUTE ON FUNCTION bound_outer_deadline TO v12_planner,v12_approver,v12_runner,v12_observer,v12_mail,v12_gateway;
+GRANT EXECUTE ON FUNCTION effective_retirement_deadline TO v12_runner,v12_observer;
 GRANT EXECUTE ON FUNCTION reserve,request_retirement TO v12_planner;
 GRANT EXECUTE ON FUNCTION arm TO v12_approver;
 GRANT EXECUTE ON FUNCTION bind_target TO v12_planner,v12_runner;

@@ -10,7 +10,7 @@ WORKDIR /app/private-control-db
 COPY ops/recovery/private-control-db.mjs ops/recovery/private-control-db.sh ./
 COPY ops/recovery/private-control-db.hba ./pg_hba.conf
 COPY ops/recovery/private-control-db-local.hba ./pg_hba.local.conf
-COPY ops/recovery/control.sql ops/recovery/provision.sql ops/recovery/revoke.sql ./
+COPY ops/recovery/control.sql ops/recovery/bind-outer-deadline.sql ops/recovery/provision.sql ops/recovery/revoke.sql ./
 ARG APPROVED_NODE
 ARG APPROVED_PG17
 ARG RELEASE_SHA

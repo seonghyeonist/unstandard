@@ -127,7 +127,12 @@ function command(action,cfg) {
   const oldIntent=secureMarker(intent), oldReady=secureMarker(ready), version=readVersion();
   if(action==="prepare") {
     const state=classifyDisk(readdirSync(mount),oldIntent,oldReady,version,cfg.identity);
-    if(state==="fresh") marker(intent,cfg.identity);
+    if(state==="fresh") {
+      // A first sweep needs a 30-minute operation window plus four-hour
+      // descendant retirement and two-hour outer retirement margins.
+      requireOk(cfg.expires-Date.now()>23400000);
+      marker(intent,cfg.identity);
+    }
     console.info(state);
   } else if(action==="ready") {
     requireOk(oldIntent===cfg.identity && oldReady===null && version==="17" &&

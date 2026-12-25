@@ -10,7 +10,7 @@ branch=refs/heads/pivot/p7-p9-recovery
    ${GITHUB_SHA:-} =~ ^[a-f0-9]{40}$ && ${GITHUB_REPOSITORY_ID:-} =~ ^[0-9]+$ &&
    ${GITHUB_REPOSITORY_OWNER_ID:-} =~ ^[0-9]+$ && -n ${GH_TOKEN:-} ]]
 mode=$1
-[[ $mode =~ ^(reserve|publish|verify|cleanup|retire)$ ]]
+[[ $mode =~ ^(reserve|publish|verify|cleanup|retire|diagnostic)$ ]]
 phase=prepare
 work=$(mktemp -d "${RUNNER_TEMP:-/tmp}/ghcr-synthetic.XXXXXXXX")
 export DOCKER_CONFIG="$work/docker"
@@ -22,10 +22,13 @@ cleanup_local() {
   local rc=$?
   trap - EXIT
   set +e
-  [[ -z $local_container ]] || docker rm -f "$local_container" >/dev/null 2>&1
-  [[ -z $image ]] || docker image rm "$image:fixture" >/dev/null 2>&1
-  [[ -z ${digest:-} || -z $image ]] || docker image rm "$image@$digest" >/dev/null 2>&1
-  docker logout ghcr.io >/dev/null 2>&1
+  # Reserve and diagnostic are API GET-only; no Docker/registry client calls.
+  if [[ $mode != diagnostic && $mode != reserve ]]; then
+    [[ -z $local_container ]] || docker rm -f "$local_container" >/dev/null 2>&1
+    [[ -z $image ]] || docker image rm "$image:fixture" >/dev/null 2>&1
+    [[ -z ${digest:-} || -z $image ]] || docker image rm "$image@$digest" >/dev/null 2>&1
+    docker logout ghcr.io >/dev/null 2>&1
+  fi
   rm -rf "$work"
   if [[ -e $work ]]; then echo "ghcr_local_cleanup_unconfirmed" >&2; exit 1; fi
   if (( rc )); then printf 'ghcr_fixture_failed mode=%s phase=%s rc=%s\n' "$mode" "$phase" "$rc" >&2; fi
@@ -34,11 +37,12 @@ cleanup_local() {
 trap cleanup_local EXIT
 api() {
   local method=$1 path=$2
-  [[ $path == /* && $path != //* && $path != *'..'* ]]
+  [[ $path == /* && $path != //* && $path != *'..'* ]] || return 1
+  [[ $mode != diagnostic || $method == GET ]] || return 1
   curl --silent --show-error --proto '=https' --max-time 20 \
     -o "$body" -w '%{http_code}' -X "$method" \
     -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2026-03-10' \
-    -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com$path"
+    -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com$path" 2>/dev/null
 }
 phase=identity
 [[ $(api GET "/repos/$repo") == 200 ]]
@@ -46,7 +50,14 @@ jq -e --arg repo "$repo" --arg owner "$owner" --arg rid "$GITHUB_REPOSITORY_ID" 
   '.full_name==$repo and .owner.login==$owner and (.id|tostring)==$rid and (.owner.id|tostring)==$oid and .private==false' "$body" >/dev/null
 bases=("/user/packages" "/users/$owner/packages")
 marker=$(jq -er '.head_commit.message' "$GITHUB_EVENT_PATH")
-if [[ $mode == retire ]]; then
+if [[ $mode == diagnostic ]]; then
+  grep -Fxq '[b2c-ghcr-read-diagnostic]' <<<"$marker"
+  run=$GITHUB_RUN_ID; attempt=$GITHUB_RUN_ATTEMPT; revision=$GITHUB_SHA
+  nonce=$(openssl rand -hex 16); reserved=$(date +%s)
+elif [[ $mode == retire ]]; then
+  if grep -Fq '[b2c-ghcr-read-diagnostic]' <<<"$marker"; then
+    echo "ghcr_diagnostic_marker_forbids_mutation" >&2; exit 1
+  fi
   # Separate root-triggered recovery run if the original workflow was cancelled.
   # Exact historical run, branch and marker, then the same synthetic package checks.
   line=$(grep -E '^\[b2c-ghcr-retire\] [0-9]+ [0-9]+ [a-f0-9]{32} [a-f0-9]{40} [0-9]{10}$' <<<"$marker")
@@ -56,6 +67,9 @@ if [[ $mode == retire ]]; then
   jq -e --arg sha "$revision" --arg a "$attempt" \
     '.name=="B2C private GHCR synthetic fixture" and .head_sha==$sha and .head_branch=="pivot/p7-p9-recovery" and .event=="push" and .status=="completed" and (.run_attempt|tonumber)>=($a|tonumber)' "$body" >/dev/null
 else
+  if grep -Fq '[b2c-ghcr-read-diagnostic]' <<<"$marker"; then
+    echo "ghcr_diagnostic_marker_forbids_mutation" >&2; exit 1
+  fi
   grep -Fxq '[b2c-ghcr-fixture]' <<<"$marker"
   run=$GITHUB_RUN_ID; attempt=$GITHUB_RUN_ATTEMPT; revision=$GITHUB_SHA
   if [[ $mode == reserve ]]; then
@@ -75,23 +89,65 @@ expected_digest=${FIXTURE_DIGEST:-}
 # GET 404 is meaningful only with a responsive authenticated package listing
 # on the same endpoint; we never print or retain unrelated package metadata.
 # A new random namespace plus two exact lookups avoids existing package edits.
+# Report only fixed endpoint roles, HTTP codes and schema categories. Never
+# display package names, counts, API bodies, headers or unrelated details.
+list_schema() {
+  if ! jq -e 'true' "$body" >/dev/null 2>&1; then printf invalid_json
+  elif ! jq -e 'type=="array"' "$body" >/dev/null 2>&1; then printf nonarray
+  elif jq -e 'length==0' "$body" >/dev/null 2>&1; then printf empty_array
+  elif ! jq -e 'all(.[]; type=="object" and (.visibility|type)=="string")' "$body" >/dev/null 2>&1; then printf visibility_missing
+  elif ! jq -e 'all(.[]; .visibility=="private")' "$body" >/dev/null 2>&1; then printf visibility_mismatch
+  elif ! jq -e 'all(.[]; (.owner|type)=="object" and (.owner.login|type)=="string")' "$body" >/dev/null 2>&1; then printf owner_missing
+  elif ! jq -e --arg owner "$owner" 'all(.[]; .owner.login==$owner)' "$body" >/dev/null 2>&1; then printf owner_mismatch
+  else printf valid_private_list
+  fi
+}
+probe_status() {
+  local status
+  if status=$(api GET "$1") && [[ $status =~ ^[0-9]{3}$ && $status != 000 ]]; then
+    printf '%s' "$status"
+  else printf transport_failure
+  fi
+}
 absence_preflight() {
-  local base status read_available=0
+  local base endpoint exact list schema read_available=0 invalid=0 existing=0
   for base in "${bases[@]}"; do
-    status=$(api GET "$base/container/$name")
-    case $status in
-      200) echo "ghcr_preexisting_package_refused" >&2; return 1;;
-      404)
-        status=$(api GET "$base?package_type=container&visibility=private&per_page=1")
-        if [[ $status == 200 ]]; then
-          jq -e --arg owner "$owner" 'type=="array" and all(.[]; .visibility=="private" and .owner.login==$owner)' "$body" >/dev/null
-          read_available=1
-        elif [[ $status != 403 && $status != 404 ]]; then return 1; fi;;
-      403) :;;
-      *) return 1;;
+    if [[ $base == /user/packages ]]; then endpoint=authenticated_user; else endpoint=named_owner; fi
+    exact=$(probe_status "$base/container/$name")
+    printf 'ghcr_read_probe endpoint=%s operation=exact_http status=%s\n' "$endpoint" "$exact"
+    case $exact in
+      200) existing=1;;
+      403|404) :;;
+      *) invalid=1;;
     esac
+    # In diagnostic mode inspect both list endpoints regardless of exact
+    # status. Reservation/publish retain the original exact-404 gating.
+    if [[ $mode == diagnostic || $exact == 404 ]]; then
+      list=$(probe_status "$base?package_type=container&visibility=private&per_page=1")
+      schema=not_applicable
+      if [[ $list == 200 ]]; then
+        schema=$(list_schema)
+        if [[ $schema == empty_array || $schema == valid_private_list ]]; then
+          [[ $exact != 404 ]] || read_available=1
+        elif [[ $exact == 404 ]]; then invalid=1; fi
+      elif [[ $list != 403 && $list != 404 && $exact == 404 ]]; then invalid=1
+      fi
+      printf 'ghcr_read_probe endpoint=%s operation=private_list_http status=%s schema=%s\n' "$endpoint" "$list" "$schema"
+    fi
   done
-  [[ $read_available == 1 ]]
+  if [[ $existing == 1 ]]; then
+    echo "ghcr_preexisting_package_refused" >&2
+    return 1
+  fi
+  if [[ $invalid == 1 ]]; then
+    echo "ghcr_read_capability_blocked reason=unexpected_status_or_schema" >&2
+    return 1
+  fi
+  if [[ $read_available != 1 ]]; then
+    echo "ghcr_read_capability_blocked reason=no_verified_private_list" >&2
+    return 1
+  fi
+  echo "ghcr_read_capability_preflight_confirmed"
 }
 # Find a positive authenticated exact metadata response. A 404 on a path
 # that doesn't support private user packages is not proof of deletion.
@@ -147,6 +203,15 @@ check_image() {
   docker rm "$local_container" >/dev/null
   local_container=
 }
+if [[ $mode == diagnostic ]]; then
+  phase=read_diagnostic
+  if absence_preflight; then
+    echo "ghcr_read_diagnostic_completed result=preflight_eligible_no_publish"
+  else
+    echo "ghcr_read_diagnostic_completed result=blocked_no_publish"
+  fi
+  exit 0
+fi
 if [[ $mode == reserve ]]; then
   phase=reservation
   absence_preflight

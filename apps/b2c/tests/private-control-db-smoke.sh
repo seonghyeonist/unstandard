@@ -141,6 +141,7 @@ phase=verify_pg_config
 [[ $(pg -c "select current_setting('server_version_num')::int between 170000 and 179999 and current_setting('ssl')='on' and current_setting('listen_addresses')='0.0.0.0' and current_setting('password_encryption')='scram-sha-256' and to_regclass('control.jobs') is not null") == t ]]
 [[ $(pg -c "select count(error)=0 from pg_hba_file_rules") == t ]]
 assert_roles
+[[ $(pg -c "select to_char(control.bound_outer_deadline() at time zone 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')") == "$deadline" ]]
 
 # The Docker network is disabled; only loopback exists. Libpq can still
 # verify the exact SAN using host + hostaddr, then the strict HBA rejects
@@ -163,12 +164,13 @@ echo "private_control_db_pg17_tls_no_tcp_admin_or_plaintext_confirmed"
 # The same external identity must reopen the existing persistent ledger.
 phase=reserve_synthetic_row
 pg -c "select control.reserve('00000000-0000-4000-8000-000000000001', repeat('a',64)::control.digest, 'service', 'tea-dcm80n61egvs73dgg64g', '00000000-0000-4000-8000-000000000002', 'evm-dcn0ubcipgvc73au2rn0')" >/dev/null
-[[ $(pg -c "select count(*)=1 and bool_and(state='RESERVED') from control.jobs") == t ]]
+[[ $(pg -c "select count(*)=1 and bool_and(state='RESERVED' and control.effective_retirement_deadline(reserved_at)<=control.bound_outer_deadline()-interval '2 hours') from control.jobs") == t ]]
 phase=restart_same_bind_mount
 docker stop --time 20 "$active" >/dev/null
 docker rm "$active" >/dev/null
 start_active
 phase=verify_persistence
-[[ $(pg -c "select count(*)=1 and bool_and(state='RESERVED') from control.jobs") == t ]]
+[[ $(pg -c "select count(*)=1 and bool_and(state='RESERVED' and control.effective_retirement_deadline(reserved_at)<=control.bound_outer_deadline()-interval '2 hours') from control.jobs") == t ]]
 assert_roles
+[[ $(pg -c "select to_char(control.bound_outer_deadline() at time zone 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')") == "$deadline" ]]
 echo "private_control_db_recreated_container_preserved_synthetic_ledger_confirmed"

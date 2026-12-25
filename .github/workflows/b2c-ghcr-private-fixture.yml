@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   reserve:
-    if: ${{ github.repository == 'seonghyeonist/unstandard' && !github.event.repository.private && !github.event.deleted && contains(github.event.head_commit.message, '[b2c-ghcr-fixture]') }}
+    if: ${{ github.repository == 'seonghyeonist/unstandard' && !github.event.repository.private && !github.event.deleted && contains(github.event.head_commit.message, '[b2c-ghcr-fixture]') && !contains(github.event.head_commit.message, '[b2c-ghcr-read-diagnostic]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     permissions:
@@ -93,7 +93,7 @@ jobs:
         run: bash tests/ghcr-private-registry.sh cleanup
 
   retire:
-    if: ${{ github.repository == 'seonghyeonist/unstandard' && !github.event.repository.private && !github.event.deleted && contains(github.event.head_commit.message, '[b2c-ghcr-retire]') }}
+    if: ${{ github.repository == 'seonghyeonist/unstandard' && !github.event.repository.private && !github.event.deleted && contains(github.event.head_commit.message, '[b2c-ghcr-retire]') && !contains(github.event.head_commit.message, '[b2c-ghcr-read-diagnostic]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -108,3 +108,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash tests/ghcr-private-registry.sh retire
+
+  read_diagnostic:
+    if: ${{ github.repository == 'seonghyeonist/unstandard' && !github.event.repository.private && !github.event.deleted && contains(github.event.head_commit.message, '[b2c-ghcr-read-diagnostic]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - working-directory: apps/b2c
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tests/ghcr-private-registry.sh diagnostic

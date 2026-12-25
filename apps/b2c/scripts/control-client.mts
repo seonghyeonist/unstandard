@@ -93,6 +93,12 @@ export async function openControl(uri: string, host: string, role: string, trust
     await client.query("set search_path = pg_catalog");
     const tls = await client.query("select ssl from pg_stat_ssl where pid=pg_backend_pid()");
     if (tls.rows[0]?.ssl !== true || !await controlRoleAllowed(client,role)) throw Error();
+    // All remote control connections, including the previously supported
+    // external certified endpoint, now require the immutable boot policy.
+    // An unbound disposable loopback CI schema must never be used remotely.
+    const bound = await client.query(`select control.bound_outer_deadline()>clock_timestamp()
+      and control.bound_outer_deadline()<=clock_timestamp()+interval '24 hours' as ok`);
+    if (bound.rows[0]?.ok !== true) throw Error();
     return client;
   } catch {
     await client.end().catch(() => {});

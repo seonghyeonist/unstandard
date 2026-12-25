@@ -1,0 +1,164 @@
+import assert from "node:assert/strict";
+import {generateKeyPairSync,createHash,sign} from "node:crypto";
+import test from "node:test";
+import {canonical,OUTER_WORKSPACE,verifyManifest,outerReadAdapter,inspectOuter,outerRetirementStep} from "../ops/recovery/outer-retirement.mjs";
+
+const start="2026-12-25T00:00:00.000Z", deadline="2026-12-26T00:00:00.000Z";
+const now=Date.parse("2026-12-25T02:00:00.000Z");
+const run="11111111-1111-4111-8111-111111111111", suffix=run.replaceAll("-","").slice(0,16);
+const project="prj-dcn0ubcipgvc73au2rmg", environment="evm-dcn0ubcipgvc73au2rn0", executorId="outside-synthetic-executor";
+const id=(prefix,c)=>prefix+"-"+c.repeat(20);
+const registry={id:"rcr-"+ "d".repeat(20),name:"unstandard-registry-"+suffix+"-pull",registry:"GITHUB",updatedAt:"2026-12-25T00:00:30.000Z"};
+const disk={role:"disk",id:id("dsk","4"),name:"control-ledger",serviceId:id("srv","3"),sizeGB:1,mountPath:"/var/lib/postgresql/data",
+  reservedAt:start,createdAt:"2026-12-25T00:02:00.000Z"};
+const imagePath="ghcr.io/example/fixture@sha256:"+"b".repeat(64);
+const services=[
+  {role:"cron",id:id("crn","1"),name:"unstandard-retire-"+suffix},
+  {role:"gateway",id:id("srv","2"),name:"unstandard-control-"+suffix},
+  {role:"database",id:id("srv","3"),name:"unstandard-control-db-"+suffix},
+].map(s=>({...s,imagePath,registryCredentialId:registry.id,reservedAt:start,createdAt:"2026-12-25T00:01:00.000Z"}));
+const manifest={version:1,workspace:OUTER_WORKSPACE,project,environment,region:"ohio",run,suffix,revision:"a".repeat(40),
+  startedAt:start,deadline,services,disk,registryCredentials:[registry]};
+const planner=generateKeyPairSync("ed25519"),observer=generateKeyPairSync("ed25519");
+const pub=k=>k.publicKey.export({type:"spki",format:"pem"}).toString();
+const fp=k=>createHash("sha256").update(k.publicKey.export({type:"spki",format:"der"})).digest("hex");
+const trust={plannerPublicKey:pub(planner),plannerFingerprint:fp(planner),observerPublicKey:pub(observer),observerFingerprint:fp(observer)};
+const envelope=(purpose,payload,key)=>({payload:structuredClone(payload),signature:sign(null,Buffer.from(purpose+"\n"+canonical(payload)),key.privateKey).toString("base64")});
+const signedManifest=(m=manifest)=>envelope("unstandard-outer-manifest-v1",m,planner);
+const gateFor=(m=manifest,patch={})=>{
+  const scope=verifyManifest(signedManifest(m),trust);
+  return envelope("unstandard-outer-gate-v1",{version:1,manifestHash:scope.manifestHash,run:m.run,
+    observedAt:"2026-12-25T01:59:00.000Z",expiresAt:"2026-12-25T02:05:00.000Z",executorId,
+    seenIds:[...m.services.map(s=>s.id),...(m.disk?[m.disk.id]:[])],
+    evidence:Object.fromEntries(["allDescendantAbsence","ledgerArchive","roleWithdrawal","innerKeyWithdrawal",
+      "schedulerQuiescence","providerSighting","outsideFence","billingReconciliation"].map(k=>[k,"c".repeat(64)])),...patch},observer);
+};
+function fixture(){
+  const records=new Map(services.map(s=>[s.id,{id:s.id,name:s.name,createdAt:s.createdAt,ownerId:OUTER_WORKSPACE,environmentId:environment,
+    type:({cron:"cron_job",gateway:"web_service",database:"private_service"})[s.role],
+    serviceDetails:{region:"ohio",runtime:"image"},imagePath:s.imagePath,registryCredential:{id:registry.id,name:registry.name},
+    autoDeploy:"no",autoDeployTrigger:"off",suspended:"suspended"}]));
+  let diskRecord={id:disk.id,name:disk.name,createdAt:disk.createdAt,serviceId:disk.serviceId,sizeGB:disk.sizeGB,mountPath:disk.mountPath};
+  let registryRecord={...registry,username:"metadata-not-secret"};
+  const calls=[];
+  const response=(value)=>value===null?new Response(null,{status:404}):Response.json(value);
+  const provider=outerReadAdapter(verifyManifest(signedManifest(),trust),"dummy-only",async(raw,opts)=>{
+    const url=new URL(raw);assert.equal(url.origin,"https://api.render.com");
+    assert.equal(opts.method,"GET");assert.equal(opts.redirect,"error");calls.push(url.pathname+url.search);
+    const path=url.pathname.replace(/^\/v1\//,"");
+    if(path==="owners/"+OUTER_WORKSPACE) return response({id:OUTER_WORKSPACE,name:"unstandard-synthetic-control"});
+    if(path==="projects/"+project) return response({id:project,name:"unstandard-rehearsal",owner:{id:OUTER_WORKSPACE},environmentIds:[environment]});
+    if(path==="environments/"+environment) return response({id:environment,name:"synthetic",projectId:project,
+      serviceIds:[...records.keys()],databasesIds:[],redisIds:[],envGroupIds:[]});
+    if(path.startsWith("services/"))return response(records.get(path.split("/").at(-1))??null);
+    if(path==="disks/"+disk.id)return response(diskRecord);
+    if(path==="registrycredentials/"+registry.id)return response(registryRecord);
+    assert.equal(url.searchParams.get("ownerId"),OUTER_WORKSPACE);
+    const wrap=(field,items)=>items.map(item=>({[field]:item,cursor:"dummy-cursor"}));
+    if(path==="projects") return response(wrap("project",[{id:project,owner:{id:OUTER_WORKSPACE}}]));
+    if(path==="services"){assert.equal(url.searchParams.get("includePreviews"),"true");return response(wrap("service",[...records.values()]));}
+    if(path==="disks")return response(wrap("disk",diskRecord?[diskRecord]:[]));
+    if(path==="registrycredentials")return response(registryRecord?[registryRecord]:[]);
+    if(["postgres","key-value","workflows","blueprints","env-groups","build-sources","dedicated-ips"].includes(path))return response([]);
+    throw Error("unexpected mock API");
+  });
+  return {provider,records,calls,clearDisk:()=>{diskRecord=null;},renameDisk:()=>{diskRecord={...diskRecord,serviceId:id("srv","9")};},
+    clearRegistry:()=>{registryRecord=null;}};
+}
+function runStep(f,patch={}){
+  const claimed=new Set(),absent=new Set(),deletes=[];
+  const guard={claim:async a=>{if(claimed.has(a.id))return false;claimed.add(a.id);return true;},
+    markAbsent:async (_hash,id,proof)=>{assert.match(proof,/^[a-f0-9]{64}$/);absent.add(id);return true;}};
+  const options={manifestEnvelope:signedManifest(),gateEnvelope:gateFor(),trust,provider:f.provider,guard,executorId,
+    clock:()=>now,wait:async()=>{},deleteExact:async a=>{
+      deletes.push(a);if(a.role==="disk")f.clearDisk();else f.records.delete(a.id);
+    },...patch};
+  return {step:()=>outerRetirementStep(options),options,guard,claimed,absent,deletes};
+}
+
+test("outer manifest must be separately signed, exact scope, bound timestamps and immutable",()=>{
+  const m=verifyManifest(signedManifest(),trust);
+  assert.equal(m.manifest.workspace,OUTER_WORKSPACE);
+  assert.ok(Object.isFrozen(m.manifest.services[0]));
+  const mutated=signedManifest();mutated.payload.workspace="tea-other";
+  assert.throws(()=>verifyManifest(mutated,trust),/outer_signature_invalid/);
+  for(const patch of [
+    {workspace:"tea-other"},{project:"prj-other"},{environment:"evm-other"},
+    {suffix:"deadbeefdeadbeef"},{deadline:"2026-12-27T00:00:00.000Z"},
+    {services:[{...services[0],name:"unstandard-production"}]},
+    {services:[{...services[0],createdAt:"2026-12-25T00:06:00.000Z"}]},
+    {disk:{...disk,serviceId:id("srv","9")}},
+  ]) assert.throws(()=>verifyManifest(signedManifest({...manifest,...patch}),trust),/outer_.*invalid/);
+  assert.throws(()=>verifyManifest(signedManifest(),{...trust,observerPublicKey:pub(planner),observerFingerprint:fp(planner)}),/outer_separation_invalid/);
+});
+
+test("raw adapter is GET-only and cannot even look up an unregistered service/disk/credential ID",async()=>{
+  const f=fixture(),scope=verifyManifest(signedManifest(),trust);
+  assert.throws(()=>f.provider.service(id("srv","9")),/outer_invalid_id/);
+  assert.throws(()=>f.provider.disk(id("dsk","9")),/outer_invalid_id/);
+  assert.throws(()=>f.provider.registryDetail(id("rcr","9")),/outer_invalid_id/);
+  const inspected=await inspectOuter(scope,f.provider,true);
+  assert.equal(inspected.targets.length,4);
+  assert.ok(inspected.targets.every(t=>t.state==="present"));
+  assert.equal(inspected.registry[0].state,"present");
+});
+
+test("outside gated teardown orders cron, gateway, disk, DB; prior sight plus two reads and no registry self-attestation",async()=>{
+  const f=fixture(),run=runStep(f);
+  for(const role of ["cron","gateway","disk","database"]){
+    const result=await run.step();
+    assert.equal(result.action.role,role);
+    assert.equal(result.action.state,"delete-requested-unconfirmed");
+    assert.equal(result.finalProof,false);
+  }
+  const done=await run.step();
+  assert.equal(done.verifiedAbsent.length,4);
+  assert.equal(done.action,null);
+  assert.equal(done.registry[0].state,"present");
+  assert.equal(done.finalProof,false);
+  assert.equal(run.deletes.length,4);
+  f.clearRegistry();
+  const again=await run.step();
+  assert.equal(again.registry[0].state,"missing-external-proof-required");
+  assert.equal(again.finalProof,false);
+  assert.equal(run.deletes.length,4);
+});
+
+test("unexpected assets, active resources, orphan disk and stale or forged outside gate fail closed before mutation",async()=>{
+  for(const mutate of [
+    f=>f.records.set(id("srv","9"),{id:id("srv","9")}),
+    f=>f.records.get(services[0].id).createdAt="2026-12-25T00:03:00.000Z",
+    f=>f.records.get(services[0].id).suspended="not_suspended",
+    f=>f.renameDisk(),
+    f=>f.records.delete(services[2].id),
+  ]){
+    const f=fixture();mutate(f);const r=runStep(f);
+    await assert.rejects(r.step(),/outer_/);assert.equal(r.deletes.length,0);
+  }
+  for(const patch of [
+    {gateEnvelope:gateFor(manifest,{expiresAt:"2026-12-25T01:59:30.000Z"})},
+    {gateEnvelope:gateFor(manifest,{seenIds:[]})},
+    {gateEnvelope:gateFor(manifest,{executorId:"outside-wrong-executor"})},
+    {deleteExact:undefined},
+  ]){
+    const r=runStep(fixture(),patch);
+    await assert.rejects(r.step(),/outer_/);assert.equal(r.deletes.length,0);
+  }
+});
+
+test("ambiguous delete consumes the external CAS and does not blindly retry an existing resource",async()=>{
+  const f=fixture();let attempts=0;
+  const r=runStep(f,{deleteExact:async()=>{attempts++;throw Error("unknown provider outcome");}});
+  assert.equal((await r.step()).action.state,"delete-unconfirmed");
+  assert.equal((await r.step()).action.state,"already-reserved-no-retry");
+  assert.equal(attempts,1);
+});
+
+test("full inventory page or 403 is not authoritative absence",async()=>{
+  const f=fixture();
+  const scope=verifyManifest(signedManifest(),trust);
+  const full={...f.provider,managedPostgres:async()=>Array(100).fill({})};
+  await assert.rejects(inspectOuter(scope,full,true),/outer_/);
+  const denied=outerReadAdapter(scope,"dummy-only",async()=>new Response(null,{status:403}));
+  await assert.rejects(inspectOuter(scope,denied,true),/outer_provider_read_unconfirmed/);
+});

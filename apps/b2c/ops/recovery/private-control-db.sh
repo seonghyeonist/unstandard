@@ -54,32 +54,45 @@ chmod 0710 "$mount"
 [[ $(stat -c '%U:%G:%a' "$mount") == root:postgres:710 ]]
 gosu postgres test -x "$mount"
 if [[ $state == fresh ]]; then
-  # An intent marker now exists. Any interrupted initialization stays blocked,
-  # never gets silently resumed/reinitialized, and needs independent cleanup.
+  # An intent marker now exists. Any interrupted initialization stays blocked.
   phase=initdb
   failure_log="$runtime/initdb.log"
   install -d -o postgres -g postgres -m 0700 "$data"
   gosu postgres initdb -D "$data" -U postgres --auth-local=peer --auth-host=reject --encoding=UTF8 --no-locale >"$failure_log" 2>&1
-  stop_init() { gosu postgres pg_ctl -D "$data" -m fast -w -t 30 stop >/dev/null 2>&1 || true; }
-  trap stop_init EXIT
-  phase=local_start
-  failure_log="$runtime/init.log"
-  gosu postgres pg_ctl -D "$data" -w -t 30 -l "$runtime/init.log" \
-    -o "-c listen_addresses='' -c unix_socket_directories=$socket -c hba_file=$app/pg_hba.local.conf -c password_encryption=scram-sha-256 -c log_statement=none -c log_min_error_statement=panic" start >/dev/null 2>&1
-  psql_local() { gosu postgres psql -h "$socket" -U postgres -X -w -v ON_ERROR_STOP=1 "$@"; }
+fi
+# Both fresh and resumed disks must verify the immutable SQL deadline before
+# opening any network listener. A legacy, missing, changed or corrupt policy
+# never falls back to the generic loopback CI behavior.
+stop_init() { gosu postgres pg_ctl -D "$data" -m fast -w -t 30 stop >/dev/null 2>&1 || true; }
+trap stop_init EXIT
+phase=local_start
+failure_log="$runtime/init.log"
+gosu postgres pg_ctl -D "$data" -w -t 30 -l "$runtime/init.log" \
+  -o "-c listen_addresses='' -c unix_socket_directories=$socket -c hba_file=$app/pg_hba.local.conf -c password_encryption=scram-sha-256 -c log_statement=none -c log_min_error_statement=panic" start >/dev/null 2>&1
+psql_local() { gosu postgres psql -h "$socket" -U postgres -X -w -v ON_ERROR_STOP=1 "$@"; }
+if [[ $state == fresh ]]; then
   phase=create_db
   failure_log="$runtime/create-db.log"
   psql_local -d postgres -c 'CREATE DATABASE unstandard_control' >"$failure_log" 2>&1
-  phase=provision_roles
+  phase=provision_roles_and_bind_deadline
   failure_log="$runtime/provision.log"
-  psql_local -d unstandard_control -f "$app/control.sql" -f "$app/provision.sql" >"$failure_log" 2>&1
+  psql_local -d unstandard_control -v "outer_deadline=$CONTROL_DB_DEADLINE" \
+    -f "$app/control.sql" -f "$app/bind-outer-deadline.sql" -f "$app/provision.sql" >"$failure_log" 2>&1
   phase=verify_nologin
   failure_log="$runtime/roles.log"
   [[ $(psql_local -d postgres -Atc "select count(*)=6 and bool_and(not rolcanlogin and rolpassword is null) from pg_authid where rolname in ('synthetic_planner','synthetic_approver','synthetic_runner','synthetic_observer','synthetic_mail','synthetic_gateway')" 2>"$failure_log") == t ]]
-  phase=local_stop
-  failure_log="$runtime/init.log"
-  gosu postgres pg_ctl -D "$data" -m fast -w -t 30 stop >/dev/null 2>&1
-  trap - EXIT
+fi
+phase=verify_outer_deadline
+failure_log="$runtime/outer-deadline.log"
+# Compare canonical UTC milliseconds against the externally pinned disk identity.
+bound=$(psql_local -d unstandard_control -Atc 'select to_char(control.bound_outer_deadline() at time zone '\''UTC'\'','\''YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'\'')' 2>"$failure_log")
+[[ "$bound" == "$CONTROL_DB_DEADLINE" ]]
+unset bound
+phase=local_stop
+failure_log="$runtime/init.log"
+gosu postgres pg_ctl -D "$data" -m fast -w -t 30 stop >/dev/null 2>&1
+trap - EXIT
+if [[ $state == fresh ]]; then
   phase=mark_ready
   failure_log=
   node "$guard" ready

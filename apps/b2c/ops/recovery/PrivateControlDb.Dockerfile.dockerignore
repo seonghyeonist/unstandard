@@ -4,5 +4,6 @@
 !ops/recovery/private-control-db.hba
 !ops/recovery/private-control-db-local.hba
 !ops/recovery/control.sql
+!ops/recovery/bind-outer-deadline.sql
 !ops/recovery/provision.sql
 !ops/recovery/revoke.sql

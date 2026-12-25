@@ -9,6 +9,7 @@ const actions = {
   finish:["planner","select control.request_retirement($1,$2)"],
   attest:["observer","select control.attest($1,$2,$3,$4,$5,$6,$7)"],
   status:["observer",`select state,fence,next_try,lease_until,retirement_requested_at,provider_seen_at,observed,final_proof,
+    control.bound_outer_deadline() as outer_deadline,control.effective_retirement_deadline(reserved_at) as effective_deadline,
     exists(select 1 from control.history where run=$1 and event='BREACH') as breached
     from control.jobs where run=$1`],
   tick:["runner"],
