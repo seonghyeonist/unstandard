@@ -1,0 +1,11 @@
+**
+!package.json
+!package-lock.json
+!scripts/control-client.mts
+!server/recovery-coordinator.mjs
+!server/recovery-receipt.mjs
+!ops/recovery/ingress.mjs
+!ops/recovery/gateway.mjs
+!ops/recovery/control.mjs
+!ops/recovery/pg-authority.mjs
+!ops/recovery/render-retirement.mjs

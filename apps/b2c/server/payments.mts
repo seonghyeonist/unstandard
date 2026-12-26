@@ -27,7 +27,7 @@ export class PaymentError extends Error {
   }
 }
 
-export type MailSink = (message: { id: string; to: string; url: string }) => Promise<void>;
+export type MailSink = (message: { id: string; to: string; url: string; kind?: "purchase" | "recovery" }) => Promise<void>;
 
 type Order = typeof orders.$inferSelect;
 type Effects = { payment?: Payment; adjustments?: Adjustment[] };
@@ -84,6 +84,7 @@ export function createPayments(db: Database, provider: PaymentProvider, key: str
   }
 
   async function createOrder(requestKey: string, owner: string, locale: Locale) {
+    if (provider.checkoutEnabled === false) throw new PaymentError(503, "checkout_paused");
     const { order, shouldCreate } = await db.transaction(async (tx) => {
       const now = clock();
       const [inserted] = await tx.insert(orders).values({
@@ -154,7 +155,10 @@ export function createPayments(db: Database, provider: PaymentProvider, key: str
       !payment.customerId) throw new PaymentError(422, "invalid_settlement");
     if (order.state === "paid") return;
 
-    await tx.update(orders).set({ state: "paid", paidAt: payment.paidAt, customerId: payment.customerId })
+    // Bind recovery to the checkout before asynchronous customer lookup.
+    const address = payment.settlementEmail && normalizeEmail(payment.settlementEmail);
+    await tx.update(orders).set({ state: "paid", paidAt: payment.paidAt, customerId: payment.customerId,
+      emailDigest: address ? hash("email", address) : null })
       .where(eq(orders.id, order.id));
     const [room] = await tx.insert(rooms).values({
       orderId: order.id, expiresAt: new Date(payment.paidAt.getTime() + roomLifetimeMs),
@@ -293,13 +297,26 @@ export function createPayments(db: Database, provider: PaymentProvider, key: str
     if (stillPending) throw new Error("Payment is still pending");
   }
 
-  async function indexEmail(orderId: string) {
+  async function indexEmail(orderId: string, send?: MailSink) {
     const [order] = await db.select().from(orders).where(eq(orders.id, orderId));
     if (!matches(order) || order.state !== "paid" || !order.customerId) return;
     const email = normalizeEmail(await provider.getCustomerEmail(order.customerId));
     if (!email) throw new Error("Invalid provider email");
-    await db.update(orders).set({ emailDigest: hash("email", email) })
-      .where(and(eq(orders.id, order.id), eq(orders.state, "paid"), eq(orders.customerId, order.customerId)));
+    if (order.emailDigest && order.emailDigest !== hash("email", email)) throw new Error("Settlement email changed");
+    if (!order.emailDigest && provider.mode !== "synthetic") throw new Error("Settlement email unavailable");
+    if (!order.emailDigest) await db.update(orders).set({ emailDigest: hash("email", email) })
+      .where(and(eq(orders.id, order.id), eq(orders.state, "paid"), eq(orders.customerId, order.customerId), isNull(orders.emailDigest)));
+    if (!send) return;
+    const allowed = await db.transaction(async (tx) => {
+      const current = await lockOrder(tx, orderId);
+      if (!matches(current) || !current.paidAt || !await activeBuyer(tx, current)) return false;
+      // Keep retries inside the provider's 24-hour deduplication window.
+      if (+clock() - +current.paidAt >= 23 * 60 * minute) return false;
+      if (current.emailDigest !== hash("email", email)) throw new Error("Settlement email changed");
+      return true;
+    });
+    if (allowed) await send({ kind: "purchase", id: order.id, to: email,
+      url: `${origin}/recover?lang=${order.checkoutLocale === "ko" ? "ko" : "en"}` });
   }
 
   async function sendRecovery(orderId: string, id: string, send: MailSink) {
@@ -315,7 +332,7 @@ export function createPayments(db: Database, provider: PaymentProvider, key: str
           gt(recoveryTokens.expiresAt, clock()), isNull(recoveryTokens.usedAt), isNull(recoveryTokens.revokedAt)));
       return !!token;
     });
-    if (allowed) await send({ id, to: email, url: `${origin}/recover#token=${recoveryValue(id)}` });
+    if (allowed) await send({ kind: "recovery", id, to: email, url: `${origin}/recover?lang=${order.checkoutLocale === "ko" ? "ko" : "en"}#token=${recoveryValue(id)}` });
   }
 
   return { provider, consumeRate, createOrder, ingest, rotateProof, claim, requestRecovery, recover,

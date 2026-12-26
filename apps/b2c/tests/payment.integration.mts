@@ -36,6 +36,7 @@ import { generatePersonalCard } from "../server/personal-card.mts";
 import { runPaymentJobs } from "../server/payment-worker.mts";
 import { createPayments, type MailSink } from "../server/payments.mts";
 import { createRepository } from "../server/repository.mts";
+import type { WriteAdmission } from "../server/write-admission.mts";
 
 if (!databaseTarget().local || process.env.B2C_DB_FIXTURES !== "disposable-loopback") {
   throw new Error("Payment integration tests require the disposable loopback runner");
@@ -83,13 +84,14 @@ after(async () => {
   await pool.end();
 });
 
-async function app(f: ReturnType<typeof fixture>, payment = f.payment, fixedIp = false, ai?: {wake: () => void}) {
+async function app(f: ReturnType<typeof fixture>, payment = f.payment, fixedIp = false, ai?: {wake: () => void},
+  writeAdmission?: WriteAdmission) {
   const origin = "http://localhost";
   const server = createAppServer(createRepository(db, f.clock), origin, {
     ai,
     payment: createPaymentHandler(payment, origin,
       (req) => fixedIp ? "127.0.0.1" : req.headers["x-test-ip"]?.toString(),
-      (orderId) => createFunnelRecorder(db, "synthetic")("checkout_open", orderId)),
+      (orderId) => createFunnelRecorder(db, "synthetic")("checkout_open", orderId), writeAdmission),
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -147,6 +149,41 @@ function adjustment(f: ReturnType<typeof fixture>, transactionId: string, overri
   return { id: randomUUID(), type: "adjustment.updated", occurredAt: f.clock(),
     adjustment: { transactionId, action: "refund", status: "approved", type: "full", currency: "USD", ...override } };
 }
+
+test("recovery pause leaves signed payment events retryable and blocks the standalone worker", async () => {
+  const f = fixture();
+  let denied: Awaited<ReturnType<WriteAdmission>> = null;
+  const admission: WriteAdmission = async () => denied;
+  const api = await app(f, f.payment, false, undefined, admission);
+  const purchase = await api.order();
+  const paid = await api.completed(purchase.orderId, purchase.transactionId);
+  const history = () => db.select().from(paymentEvents).where(eq(paymentEvents.orderId, purchase.orderId));
+  const paidState = () => db.select({state: orders.state}).from(orders).where(eq(orders.id, purchase.orderId));
+  denied = "recovery_write_paused";
+  const blocked = await api.postEvent(paid);
+  assert.equal(blocked.status, 503);
+  assert.deepEqual(blocked.body, {error: denied});
+  assert.equal((await api.postEvent(paid, "invalid")).status, 401);
+  const pendingJobs = await db.select().from(jobs).where(eq(jobs.orderId, purchase.orderId));
+  await assert.rejects(runPaymentJobs(db, f.payment, async () => assert.fail("mail sent while paused"),
+    1, admission), /recovery_write_paused/);
+  assert.deepEqual(await db.select().from(jobs).where(eq(jobs.orderId, purchase.orderId)), pendingJobs);
+  assert.deepEqual(await history(), []);
+  assert.deepEqual(await paidState(), [{state: "pending"}]);
+  denied = "recovery_authority_unavailable";
+  const unavailable = await api.postEvent(paid);
+  assert.equal(unavailable.status, 503);
+  assert.deepEqual(unavailable.body, {error: denied});
+  denied = null;
+  assert.equal((await api.postEvent(paid)).status, 200);
+  assert.equal((await api.postEvent(paid)).status, 200);
+  assert.equal((await history()).length, 1);
+  assert.deepEqual(await paidState(), [{state: "paid"}]);
+  const claim = await api.call("/orders/claim", {orderId: purchase.orderId}, {cookie: purchase.proof});
+  assert.equal(claim.status, 200);
+  assert.ok(claim.cookie);
+  assert.equal((await api.call(card, undefined, {cookie: claim.cookie})).status, 202);
+});
 
 test("order ownership, idempotency, concurrent checkout and claim, exact 14-day room", async () => {
   const f = fixture();
@@ -249,6 +286,39 @@ test("commit failure rolls back ledger and access, then the same event can be re
   assert.equal((await db.select().from(rooms).where(eq(rooms.orderId, order.orderId))).length, 1);
 });
 
+test("settlement binds the address before a customer changes email", async () => {
+  const f = fixture();
+  const api = await app(f);
+  const order = await api.order();
+  const event = await api.completed(order.orderId, order.transactionId);
+  const settlementEmail = await f.provider.getCustomerEmail(event.payment.customerId);
+  Object.assign(event.payment, {settlementEmail});
+  assert.equal((await api.postEvent(event)).status, 200);
+  f.provider.emails.set(event.payment.customerId, randomUUID() + "@example.test");
+  await assert.rejects(f.payment.indexEmail(order.orderId), /Settlement email changed/);
+  await f.payment.requestRecovery(settlementEmail);
+  const [queued] = await db.select().from(recoveryTokens).where(eq(recoveryTokens.orderId, order.orderId));
+  assert.ok(queued);
+  await assert.rejects(f.payment.sendRecovery(order.orderId, queued.id, async () => assert.fail()), /Settlement email changed/);
+});
+
+test("expired access and wrong email return generic acceptance without recovery tokens", async () => {
+  const f = fixture();
+  const api = await app(f);
+  const order = await api.order();
+  const event = await api.completed(order.orderId, order.transactionId);
+  assert.equal((await api.postEvent(event)).status, 200);
+  await f.payment.indexEmail(order.orderId);
+  const email = await f.provider.getCustomerEmail(event.payment.customerId);
+  const wrong = await api.call("/recovery/request", { email: randomUUID() + "@example.test" });
+  f.advance(14 * 24 * 60 + 1);
+  const expired = await api.call("/recovery/request", { email });
+  assert.equal(expired.status, 202);
+  assert.equal(wrong.status, 202);
+  assert.deepEqual(expired.body, wrong.body);
+  assert.equal((await db.select().from(recoveryTokens).where(eq(recoveryTokens.orderId, order.orderId))).length, 0);
+});
+
 test("recovery is generic, digest-only, expiring, revocable and consumed once under concurrency", async () => {
   const f = fixture();
   const api = await app(f);
@@ -269,12 +339,19 @@ test("recovery is generic, digest-only, expiring, revocable and consumed once un
     await f.payment.sendRecovery(order.orderId, queued.id, sink);
     const url = outbox.get(queued.id);
     assert.ok(url);
+    assert.equal(new URL(url).searchParams.get("lang"), "ko");
     const token = new URLSearchParams(new URL(url).hash.slice(1)).get("token");
     assert.ok(token);
     assert.notEqual(queued.digest, token);
     return token;
   }
   const expired = await requestLink();
+  await runPaymentJobs(db, f.payment, async () => assert.fail("delivery paused"), 25, undefined, false);
+  const held = (await db.select().from(jobs).where(eq(jobs.orderId, order.orderId))).find(j => j.kind === "recovery_mail");
+  assert.equal(held?.attempts, 0);
+  const repeated = await Promise.all([1, 2].map(() => api.call("/recovery/request", { email })));
+  assert.ok(repeated.every(response => response.status === 202));
+  assert.equal((await db.select().from(recoveryTokens).where(eq(recoveryTokens.orderId, order.orderId))).length, 1);
   f.advance(15);
   assert.equal((await api.call("/recovery/claim", { token: expired })).status, 404);
   const token = await requestLink();
@@ -1217,4 +1294,28 @@ test("AI reservations use the paid buyer and a shared monthly ceiling, then rech
   assert.equal((await db.select().from(aiReports).where(eq(aiReports.id, reportId)))[0].output, null);
   assert.equal((await db.select().from(aiReservations).where(eq(aiReservations.jobId, job.id))).length, 1);
   assert.equal(await store.reserve(job.id, 1), "inactive");
+});
+
+test("a missed refund webhook is caught by the next paid-order sweep without growing the queue", async () => {
+  const {f, api, cookie, orderId, transactionId} = await cardPurchase(new Date("2027-04-01T00:00:00Z"));
+  const run = () => runPaymentJobs(db, f.payment, async () => {}, 200, undefined, false);
+  const sweep = async () => (await db.select().from(jobs).where(eq(jobs.orderId, orderId)))
+    .filter(j => j.kind === "reconcile_payment" && j.revision === 1);
+  f.advance(60);
+  await run();
+  const [first] = await sweep();
+  assert.ok(first?.finishedAt);
+  f.provider.adjustments.set(transactionId, [adjustment(f, transactionId).adjustment]);
+  f.advance(59);
+  await run();
+  assert.equal((await sweep())[0].id, first.id);
+  f.advance(1);
+  await Promise.all([run(), run()]);
+  const current = await sweep();
+  assert.equal(current.length, 1);
+  assert.notEqual(current[0].id, first.id);
+  assert.equal(current[0].attempts, 1);
+  assert.ok(current[0].finishedAt);
+  assert.equal((await db.select().from(orders).where(eq(orders.id, orderId)))[0].state, "refunded");
+  assert.equal((await api.call(card, undefined, {cookie})).status, 410);
 });

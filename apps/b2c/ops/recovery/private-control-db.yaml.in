@@ -1,0 +1,32 @@
+# REVIEW ONLY, NEVER SYNC UNDER USD 0. PAID private service + persistent disk.
+# Target only workspace tea-dcm80n61egvs73dgg64g, existing project
+# prj-dcn0ubcipgvc73au2rmg, environment evm-dcn0ubcipgvc73au2rn0.
+# Create one exact reserved service via independently authorized deployment;
+# this template intentionally does not attempt resource creation itself.
+services:
+  - type: pserv
+    name: unstandard-control-db-REPLACE_RUN
+    runtime: image
+    image:
+      url: REPLACE_PRIVATE_PG17_IMAGE_BY_DIGEST
+      creds: {name: REPLACE_TEMP_READ_ONLY_REGISTRY}
+    region: ohio
+    plan: 0.5c-512mb
+    autoDeployTrigger: "off"
+    disk:
+      name: control-ledger
+      mountPath: /var/lib/postgresql/data
+      sizeGB: 1
+    envVars:
+      - {key: CONTROL_DB_PHASE, value: bootstrap}
+      - {key: CONTROL_DB_CONFIRM, value: synthetic-control-db-v1}
+      - {key: CONTROL_DB_WORKSPACE, value: tea-dcm80n61egvs73dgg64g}
+      - {key: CONTROL_DB_ENVIRONMENT, value: evm-dcn0ubcipgvc73au2rn0}
+      - {key: CONTROL_DB_RUN, value: REPLACE_RUN}
+      - {key: CONTROL_DB_REVISION, value: REPLACE_FULL_SHA}
+      - {key: CONTROL_DB_DEADLINE, value: REPLACE_CANONICAL_UTC_ISO}
+# After independent provider hostname and service ID readback ONLY, change phase
+# to activate and supply CONTROL_DB_HOST, CONTROL_DB_EXPECT_SERVICE_ID and
+# CONTROL_DB_CA_SHA256 from the reviewed manifest. Runtime secret files
+# /etc/secrets/control-db.crt, control-db.key and PUBLIC control-db-ca.pem.
+# No automatic sync or plaintext/superuser credentials.

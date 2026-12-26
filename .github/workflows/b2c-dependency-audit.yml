@@ -1,0 +1,45 @@
+name: B2C dependency audit
+
+on:
+  push:
+    branches: [pivot/p7-p9-recovery]
+    paths:
+      - apps/b2c/package.json
+      - apps/b2c/package-lock.json
+      - .github/workflows/b2c-dependency-audit.yml
+  pull_request:
+    branches: [pivot/p7-p9-recovery]
+    paths:
+      - apps/b2c/package.json
+      - apps/b2c/package-lock.json
+      - .github/workflows/b2c-dependency-audit.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: b2c-dependency-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    if: github.repository == 'seonghyeonist/unstandard' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: apps/b2c
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24.x
+      - name: Audit locked production and tooling dependencies (no install)
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          status=0
+          npm audit --omit=dev --audit-level=low --registry=https://registry.npmjs.org || status=1
+          npm audit --audit-level=low --registry=https://registry.npmjs.org || status=1
+          exit "$status"

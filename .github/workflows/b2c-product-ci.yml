@@ -2,13 +2,13 @@ name: B2C product CI
 
 on:
   push:
-    branches: [pivot/b2c-v4-product-acceleration]
+    branches: [pivot/b2c-v4-product-acceleration, pivot/p7-p9-recovery]
 
 permissions:
   contents: read
 
 concurrency:
-  group: b2c-product-ci
+  group: b2c-product-ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -84,6 +84,20 @@ jobs:
           curl --silent --user "b2c:$SMOKE_KEY" "$origin/api/b2c/me/card" | jq -e '.error == "unauthenticated"'
           curl --silent --request POST "$origin/api/b2c/webhooks/polar" | jq -e '.error == "invalid_signature"'
           node scripts/verify-release-tls.mts "$origin"
+      - name: Check pair safeguards
+        run: bash tests/rollback-image-pair.test.sh
+      - name: Switch real product images against one disposable PG17
+        if: github.ref == 'refs/heads/pivot/p7-p9-recovery' && contains(github.event.head_commit.message, '[b2c-rollback]')
+        timeout-minutes: 7
+        run: |
+          # This fixed source is already covered by the product CI, unlike HEAD^
+          # which can merely be a documentation/rehearsal change.
+          predecessor=ca9ce5d1000b1bebb6a623afe999f98ac581703d
+          # Fetch ancestry only for the opt-in rehearsal, pinned to its own SHA.
+          if [[ "$(git rev-parse --is-shallow-repository)" == true ]]; then
+            git fetch --no-tags --unshallow origin "$GITHUB_SHA"
+          fi
+          bash tests/rollback-runtime.sh "$predecessor"
       - name: Start and remove the isolated Compose rehearsal
         run: |
           compose=(docker compose -p "b2c-rehearsal-${GITHUB_RUN_ID}" -f ops/compose.rehearsal.yml)
@@ -100,3 +114,42 @@ jobs:
             fetch("http://127.0.0.1:8080/readyz", {signal: AbortSignal.timeout(5000)})
               .then(response => { if (response.status !== 204) process.exitCode = 1; })
               .catch(() => { process.exitCode = 1; });'
+      - name: Check standalone controller and product image boundaries
+        run: |
+          docker build -f ops/recovery/Controller.Dockerfile --build-arg RELEASE_SHA="$GITHUB_SHA" -t control-ci .
+          docker run --rm --network none control-ci sh -ec '
+            test ! -e server/start.mts && test ! -e db && test ! -e src
+            node -e "import(\"./ops/recovery/gateway.mjs\")"
+            node --check ops/recovery/ingress.mjs
+            test "$(cat revision)" = "$1"' -- "$GITHUB_SHA"
+          docker run --rm --network none b2c-product-ci sh -ec 'test ! -e ops && test ! -e scripts/control-client.mts'
+          docker build --build-arg APPROVED_PRODUCT=b2c-product-ci --build-arg PRODUCT_SHA="$GITHUB_SHA" -t wrapper-ci ops/rehearsal
+          docker run --rm --network none wrapper-ci sh -ec 'node --check runtime.mjs && test ! -e ops'
+
+  isolated-fixtures:
+    if: github.repository == 'seonghyeonist/unstandard' && github.ref == 'refs/heads/pivot/p7-p9-recovery' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: apps/b2c
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and smoke-test standalone synthetic mail fixture (network-none runtime)
+        run: B2C_MAIL_FIXTURE_SMOKE_CONFIRM=synthetic-network-none bash ops/rehearsal/mail-fixture-smoke.sh
+
+  private-control-fixture:
+    if: github.repository == 'seonghyeonist/unstandard' && github.ref == 'refs/heads/pivot/p7-p9-recovery' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: apps/b2c
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and smoke-test synthetic private PG17 control (network-none runtime)
+        run: UNSTANDARD_PRIVATE_CONTROL_SMOKE=synthetic-local-only bash tests/private-control-db-smoke.sh

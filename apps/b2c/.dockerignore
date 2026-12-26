@@ -11,3 +11,6 @@
 !server/**
 !db/
 !db/**
+
+!scripts/payment-jobs.mts
+!scripts/sandbox-helpers.mts

@@ -1,13 +1,18 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { request } from "node:http";
+import { createServer, request } from "node:http";
 import { after, before, test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { eq, sql } from "drizzle-orm";
 import { connectDatabase, databaseTarget } from "../db/client.mts";
-import { cards, invites, members, orders, paymentEvents, rooms, rounds, sessions, submissions } from "../db/schema.mts";
+import { cards, funnelEvents, invites, members, orders, paymentEvents, rooms, rounds, sessions, submissions } from "../db/schema.mts";
 import { createAppServer } from "../server/http.mts";
+import { createFetchAdapter } from "../server/fetch-adapter.mts";
+import { createRuntime } from "../server/runtime.mts";
 import { createRepository } from "../server/repository.mts";
 import { cookieName, digestToken, issueSession, revokeSession, roomLifetimeMs } from "../server/session.mts";
 
@@ -66,16 +71,16 @@ function call(path: string, cookie?: string, body?: unknown, requestOrigin: stri
   });
 }
 
-async function fixture() {
-  now = paidAt;
+async function fixture(createdAt = paidAt) {
+  now = createdAt;
   return db.transaction(async (tx) => {
     const providerTx = "txn_fixture_" + randomUUID();
     const [order] = await tx.insert(orders).values({
       requestKey: randomUUID(), sku: "reconnect", usdCents: 899, priceId: "pri_fixture", providerTx,
-      state: "paid", paidAt,
+      state: "paid", paidAt: createdAt,
     }).returning({id: orders.id});
     const [room] = await tx.insert(rooms).values({
-      orderId: order.id, expiresAt: new Date(paidAt.getTime() + roomLifetimeMs),
+      orderId: order.id, expiresAt: new Date(createdAt.getTime() + roomLifetimeMs),
     }).returning({id: rooms.id});
     const [buyer, partner] = await tx.insert(members).values([
       {roomId: room.id, role: "buyer", locale: "en"},
@@ -136,6 +141,223 @@ test("authenticated locale writes enforce origin, input contract and revision un
   assert.equal(owner.revision, 1);
   assert.equal(owner.locale, "ko");
   assert.equal(partner.revision, 0);
+});
+
+test("runtime admits locale writes only with the pinned, available recovery authority", async () => {
+  // Load the Worker entry without importing its Cloudflare deployment wrapper.
+  type AuthorityStore = {transaction: (run: (tx: {
+    get(key: string): unknown; put(key: string, value: unknown): void; delete(key: string): void;
+  }) => Promise<unknown>) => Promise<unknown>};
+  const {handleRecoveryRequest}: {handleRecoveryRequest: (
+    storage: AuthorityStore, env: Record<string, string>, request: Request) => Promise<Response>} =
+    await import(new URL("../server/recovery-coordinator.mjs", import.meta.url).href);
+  const values = new Map<string, unknown>();
+  const storage: AuthorityStore = {transaction: run => run({
+    get: key => values.get(key), put: (key, value) => { values.set(key, value); },
+    delete: key => { values.delete(key); },
+  })};
+  const lineage = randomUUID();
+  const grant = "d".repeat(64);
+  const operator = "a".repeat(64);
+  const maintainer = "b".repeat(64);
+  const verifier = "c".repeat(64);
+  const credentials = {RECOVERY_LINEAGE: lineage, RECOVERY_ADMISSION_TOKEN: grant,
+    RECOVERY_OPERATOR_TOKEN: operator, RECOVERY_MAINTENANCE_TOKEN: maintainer, RECOVERY_VERIFIER_TOKEN: verifier};
+  let available = true;
+  const authority = createServer(async (req, res) => {
+    if (!available) return res.destroy();
+    const response = await handleRecoveryRequest(storage, credentials, new Request(
+      "https://authority.example" + req.url, {headers: {Authorization: req.headers.authorization ?? ""}}));
+    res.writeHead(response.status, {"Content-Type": "application/json"});
+    res.end(await response.text());
+  }).listen(0, "127.0.0.1");
+  let runtime: ReturnType<typeof createRuntime> | undefined;
+  try {
+    await once(authority, "listening");
+    const address = authority.address();
+    assert(address && typeof address !== "string");
+    const issue = async (path: string, token: string, operationId: string, input: object) => {
+      const response = await handleRecoveryRequest(storage, credentials, new Request("https://authority.example/" + path, {
+        method: "POST", headers: {Authorization: "Bearer " + token},
+        body: JSON.stringify({lineage, operationId, ...input}),
+      }));
+      assert.equal(response.status, 200, await response.clone().text());
+      return response.json();
+    };
+    const maintenance = randomUUID();
+    const sha256 = "e".repeat(64);
+    await issue("acquire", maintainer, maintenance, {generation: 0});
+    const {receiptHash} = await issue("publish", maintainer, maintenance,
+      {generation: 0, sha256, records: 0, recordTags: [], encryptedLedger: "a".repeat(64)});
+    await issue("release", maintainer, maintenance, {});
+    const f = await fixture(new Date());
+    const env = {...process.env, B2C_ORIGIN: origin, B2C_AI_ENABLED: "false", B2C_PAYMENT_MODE: undefined,
+      B2C_RECOVERY_ADMISSION_REQUIRED: "true", B2C_RECOVERY_ADMISSION_ORIGIN: "http://127.0.0.1:" + address.port,
+      B2C_RECOVERY_ADMISSION_TOKEN: grant, B2C_RECOVERY_ADMISSION_LINEAGE: lineage,
+      B2C_RECOVERY_ADMISSION_GENERATION: "1", B2C_RECOVERY_ADMISSION_RECEIPT: receiptHash};
+    assert.throws(() => createRuntime({...env, B2C_RECOVERY_ADMISSION_TOKEN: undefined}), /invalid_recovery_write_admission/);
+    assert.throws(() => createRuntime({B2C_ORIGIN: origin, B2C_RECOVERY_ADMISSION_REQUIRED: "tru"}),
+      /invalid_recovery_write_admission/);
+    runtime = createRuntime(env);
+    const handle = createFetchAdapter(runtime.handler);
+    const write = async (locale: string, revision: number, from: string | null = origin) => {
+      const response = await handle(new Request(origin + "/api/b2c/rooms/" + f.roomId + "/me", {
+        method: "PATCH", body: JSON.stringify({locale, revision}),
+        headers: {Cookie: f.cookie, "Content-Type": "application/json", "X-Forwarded-Origin": origin,
+          ...(from === null ? {} : {Origin: from})},
+      }));
+      return {status: response.status, body: await response.json()};
+    };
+    const row = () => db.select({locale: members.locale, revision: members.revision})
+      .from(members).where(eq(members.id, f.buyer));
+    assert.equal((await write("ko", 0)).status, 200);
+    assert.deepEqual(await row(), [{locale: "ko", revision: 1}]);
+    const restore = randomUUID();
+    const checkpoint = {generation: 1, sha256, receiptHash};
+    await issue("acquire", operator, restore, checkpoint);
+    assert.deepEqual(await write("en", 1), {status: 503, body: {error: "recovery_write_paused"}});
+    available = false;
+    assert.deepEqual(await write("en", 1), {status: 503, body: {error: "recovery_authority_unavailable"}});
+    assert.equal((await handle(new Request(origin + "/api/b2c/rooms/" + f.roomId,
+      {headers: {Cookie: f.cookie}}))).status, 200);
+    for (const rejected of [null, "null", "https://wrong.example", origin + "/"]) {
+      assert.deepEqual(await write("en", 1, rejected), {status: 403, body: {error: "origin"}});
+    }
+    assert.deepEqual(await row(), [{locale: "ko", revision: 1}]);
+    available = true;
+    for (const [expectedPhase, phase] of [["locked", "restoring"], ["restoring", "replaying"],
+      ["replaying", "verifying"], ["verifying", "verified"]]) {
+      await issue("transition", phase === "verified" ? verifier : operator, restore, {...checkpoint, expectedPhase, phase});
+    }
+    assert.deepEqual(await write("en", 1), {status: 503, body: {error: "recovery_write_paused"}});
+    await issue("release", verifier, restore, {disposition: "verified"});
+    credentials.RECOVERY_ADMISSION_TOKEN = "f".repeat(64);
+    assert.deepEqual(await write("en", 1), {status: 503, body: {error: "recovery_authority_unavailable"}});
+    credentials.RECOVERY_ADMISSION_TOKEN = grant;
+    assert.equal((await write("en", 1)).status, 200);
+    assert.deepEqual(await row(), [{locale: "en", revision: 2}]);
+    const next = randomUUID();
+    await issue("acquire", maintainer, next, {generation: 1, receiptHash});
+    const updated = await issue("publish", maintainer, next,
+      {generation: 1, sha256, records: 0, recordTags: [], encryptedLedger: "a".repeat(64)});
+    await issue("release", maintainer, next, {});
+    assert.deepEqual(await write("ko", 2), {status: 503, body: {error: "recovery_authority_unavailable"}});
+    await runtime.pool.end();
+    runtime = undefined;
+    runtime = createRuntime({...env, B2C_RECOVERY_ADMISSION_GENERATION: "2",
+      B2C_RECOVERY_ADMISSION_RECEIPT: updated.receiptHash});
+    const resumed = await createFetchAdapter(runtime.handler)(new Request(origin + "/api/b2c/rooms/" + f.roomId + "/me", {
+      method: "PATCH", body: JSON.stringify({locale: "ko", revision: 2}),
+      headers: {Cookie: f.cookie, "Content-Type": "application/json", Origin: origin},
+    }));
+    assert.equal(resumed.status, 200);
+    assert.deepEqual(await row(), [{locale: "ko", revision: 3}]);
+  } finally {
+    authority.closeAllConnections();
+    await new Promise<void>(resolve => authority.close(() => resolve()));
+    await runtime?.pool.end();
+  }
+});
+
+test("shutdown drains an admitted locale write and a detached request that still needs the pool", {timeout: 15_000}, async () => {
+  const f = await fixture(new Date());
+  const lineage = randomUUID();
+  const receiptHash = "a".repeat(64);
+  const startupSweep = new AbortController();
+  const admittedLanding = new AbortController();
+  const release = new AbortController();
+  let admissions = 0;
+  const authority = createServer((_req, res) => {
+    const allow = () => res.writeHead(200, {"Content-Type": "application/json"})
+      .end(JSON.stringify({lineage, generation: 1, receiptHash}));
+    if (!startupSweep.signal.aborted) {
+      allow();
+      startupSweep.abort();
+      return;
+    }
+    if (admittedLanding.signal.aborted) {
+      res.writeHead(409, {"Content-Type": "application/json"}).end('{"error":"recovery_write_paused"}');
+      return;
+    }
+    if (++admissions === 1) {
+      allow();
+      return;
+    }
+    release.signal.addEventListener("abort", allow, {once: true});
+    admittedLanding.abort();
+  }).listen(0, "127.0.0.1");
+  await once(authority, "listening");
+  const address = authority.address();
+  assert(address && typeof address !== "string");
+  const portProbe = createServer().listen(0, "127.0.0.1");
+  await once(portProbe, "listening");
+  const appAddress = portProbe.address();
+  assert(appAddress && typeof appAddress !== "string");
+  await new Promise<void>(resolve => portProbe.close(() => resolve()));
+  const child = spawn(process.execPath, [fileURLToPath(new URL("../server/start.mts", import.meta.url))], {
+    env: {...process.env, PORT: String(appAddress.port), B2C_BIND_HOST: "127.0.0.1", B2C_ORIGIN: origin,
+      B2C_PAYMENT_MODE: undefined, B2C_AI_ENABLED: "false", B2C_RECOVERY_ADMISSION_REQUIRED: "true",
+      B2C_RECOVERY_ADMISSION_ORIGIN: "http://127.0.0.1:" + address.port,
+      B2C_RECOVERY_ADMISSION_TOKEN: "b".repeat(64), B2C_RECOVERY_ADMISSION_LINEAGE: lineage,
+      B2C_RECOVERY_ADMISSION_GENERATION: "1", B2C_RECOVERY_ADMISSION_RECEIPT: receiptHash},
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  const exit = once(child, "exit");
+  const blocker = await pool.connect();
+  try {
+    assert.match(String((await once(child.stdout, "data", {signal: AbortSignal.timeout(5_000)}))[0]), /b2c_server_listening/);
+    if (!startupSweep.signal.aborted) await once(startupSweep.signal, "abort", {signal: AbortSignal.timeout(2_000)});
+    await blocker.query("begin");
+    await blocker.query("select 1 from b2c.orders where id = $1 for update", [f.orderId]);
+    const req = request({hostname: appAddress.address, port: appAddress.port, method: "PATCH",
+      path: "/api/b2c/rooms/" + f.roomId + "/me", headers: {Cookie: f.cookie, Origin: origin,
+        "Content-Type": "application/json"}});
+    req.on("error", () => {});
+    req.end(JSON.stringify({locale: "ko", revision: 0}));
+    const waitingBy = AbortSignal.timeout(2_000);
+    for (;;) {
+      await blocker.query("select pg_stat_clear_snapshot()");
+      const {rows: [state]} = await blocker.query<{waiting: boolean}>(`
+        select exists (select 1 from pg_stat_activity
+          where datname = current_database() and pg_backend_pid() = any(pg_blocking_pids(pid))) as waiting
+      `);
+      if (state.waiting) break;
+      assert.equal(waitingBy.aborted, false, "locale write did not reach the blocked order row");
+      await delay(15);
+    }
+    const sampleViews = () => db.$count(funnelEvents, eq(funnelEvents.event, "sample_view"));
+    const viewsBefore = await sampleViews();
+    const landing = request({hostname: appAddress.address, port: appAddress.port, path: "/?sample=1"});
+    landing.on("error", () => {});
+    landing.end();
+    if (!admittedLanding.signal.aborted) await once(admittedLanding.signal, "abort", {signal: AbortSignal.timeout(2_000)});
+    assert.equal(child.kill("SIGTERM"), true);
+    await Promise.all([req, landing].map(socket => new Promise<void>(resolve => {
+      socket.once("close", resolve);
+      socket.destroy();
+    })));
+    const stopBy = AbortSignal.timeout(1_000);
+    for (;;) {
+      const health = await fetch("http://127.0.0.1:" + appAddress.port + "/healthz",
+        {signal: AbortSignal.timeout(150)}).catch(() => null);
+      if (health === null || health.status === 503) break;
+      assert.equal(stopBy.aborted, false, "app ingress did not close on SIGTERM");
+      await delay(15);
+    }
+    release.abort();
+    await blocker.query("rollback");
+    assert.deepEqual(await exit, [0, null]);
+    const [saved] = await db.select().from(members).where(eq(members.id, f.buyer));
+    assert.deepEqual({locale: saved.locale, revision: saved.revision}, {locale: "ko", revision: 1});
+    assert.equal(await sampleViews(), viewsBefore + 1);
+  } finally {
+    release.abort();
+    await blocker.query("rollback").finally(() => blocker.release());
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await exit;
+    authority.closeAllConnections();
+    await new Promise<void>(resolve => authority.close(() => resolve()));
+  }
 });
 
 test("invalidated sessions, members and entitlements stop reads and writes", async () => {

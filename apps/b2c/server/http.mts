@@ -12,9 +12,13 @@ import type { PairOperation } from "./pair-repository.mts";
 import { servePair } from "./pair-page.mts";
 import { serveInvite } from "./invite-page.mts";
 import { servePersonalCard } from "./personal-card-page.mts";
+import { hasSandboxAccess, polarWebhookPath, sandboxAuthChallenge } from "./sandbox-access.mts";
+import { merchantReview } from "./merchant-review.mts";
+import { renderHelp } from "./support.mts";
 import { serveCheckout } from "./checkout.mts";
 import { landingPolicy, renderLanding } from "../src/landing.mjs";
 import { isAiGoal } from "./ai-jobs.mts";
+import type { WriteAdmission } from "./write-admission.mts";
 
 const root = new URL("../dist/", import.meta.url);
 const assets = new Map([
@@ -58,15 +62,24 @@ async function readUpdate(req: HttpRequest) {
 }
 
 type AppOptions = {
+  reviewKey?: string;
+  live?: boolean;
+  checkoutPaused?: boolean;
   payment?: ReturnType<typeof createPaymentHandler>;
   serveStatic?: boolean;
   recordFunnel?: ReturnType<typeof createFunnelRecorder>;
   productRate?: (scope: ProductRateScope, request: HttpRequest) => Promise<number>;
   runCardJob?: (orderId: string) => Promise<void>;
   ai?: {wake: () => void};
+  writeAdmission?: WriteAdmission;
 };
 
 export function createAppHandler(repository: Repository, origin: string, options: AppOptions = {}) {
+  const reviewKey = options.reviewKey;
+  if (reviewKey !== undefined && (!/^[a-f0-9]{64}$/i.test(reviewKey) ||
+      options.live !== false || options.checkoutPaused !== true || !options.payment)) {
+    throw Error("invalid_merchant_review_config");
+  }
   const expectedOrigin = new URL(origin);
   const loopbackHttp = expectedOrigin.protocol === "http:" &&
     ["127.0.0.1", "localhost", "[::1]"].includes(expectedOrigin.hostname);
@@ -77,9 +90,36 @@ export function createAppHandler(repository: Repository, origin: string, options
   return async (req: HttpRequest, res: HttpResponse) => {
     const path = req.url?.split("?", 1)[0] ?? "";
     try {
+      // No commercial market is approved for admission. Keep protected
+      // sandbox review and existing order claims, recovery and signed webhooks.
+      const review = reviewKey !== undefined && ["/merchant-review", "/", "/api/b2c/landing"].includes(path);
+      if (reviewKey !== undefined && path !== polarWebhookPath) {
+        if (!hasSandboxAccess(reviewKey, req.headers.authorization)) {
+          res.writeHead(401, {"Cache-Control": "no-store", "WWW-Authenticate": sandboxAuthChallenge});
+          res.end();
+          return;
+        }
+      }
+      if ((reviewKey !== undefined || options.live === true) &&
+          ["/api/b2c/orders", "/api/b2c/me/invite", "/api/b2c/invites/claim",
+            "/api/b2c/invite", "/invite", "/api/b2c/invite-script"].includes(path)) {
+        return json(res, 403, {error: "enrollment_closed"});
+      }
+      if (options.live === true && ["/", "/api/b2c/landing", "/index.html"].includes(path)) {
+        return json(res, 403, {error: "enrollment_closed"});
+      }
       const page = path === "/api/b2c/checkout" ? "/checkout" : path === "/api/b2c/recover" ? "/recover" : path;
       if (servePersonalCard(req, res, path) || serveInvite(req, res, path) || servePair(req, res, path)) return;
-      if (options.payment && serveCheckout(req, res, page)) return;
+      if (options.payment && serveCheckout(req, res, page, options.live, options.live === true || options.checkoutPaused)) return;
+      if ((review || path === "/help" || path === "/api/b2c/help") && (req.method === "GET" || req.method === "HEAD")) {
+        const ko = new URLSearchParams(req.url?.split("?", 2)[1]).get("lang") === "ko";
+        res.writeHead(200, {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
+          "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff",
+          "Content-Security-Policy": "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"});
+        const render = review ? merchantReview : renderHelp;
+        res.end(req.method === "HEAD" ? undefined : render(ko, process.env.B2C_SUPPORT_EMAIL));
+        return;
+      }
       if (options.payment && await options.payment(req, res, path)) return;
       if ((path === "/" || path === "/api/b2c/landing") && (req.method === "GET" || req.method === "HEAD")) {
         const query = new URLSearchParams(req.url?.split("?", 2)[1]);
@@ -88,7 +128,7 @@ export function createAppHandler(repository: Repository, origin: string, options
         res.writeHead(200, {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
           "Referrer-Policy": "no-referrer", "Content-Security-Policy": landingPolicy,
           "X-Content-Type-Options": "nosniff"});
-        res.end(req.method === "HEAD" ? undefined : renderLanding(locale, Boolean(options.payment)));
+        res.end(req.method === "HEAD" ? undefined : renderLanding(locale, Boolean(options.payment) && !options.checkoutPaused));
         return;
       }
       const asset = options.serveStatic === false ? undefined : assets.get(path);
@@ -118,6 +158,11 @@ export function createAppHandler(repository: Repository, origin: string, options
       }
       if (isWrite && req.headers.origin !== expectedOrigin.origin) return json(res, 403, {error: "origin"});
       const digest = readSessionCookie(req.headers.cookie);
+      if (!inviteClaim && !digest) return json(res, 401, {error: "unauthenticated"});
+      if (isWrite && options.writeAdmission) {
+        const denied = await options.writeAdmission();
+        if (denied) return json(res, 503, {error: denied});
+      }
       const scope = inviteClaim ? "invite-claim" : invite ? "invite-create" :
         cardInput ? "card-input" : pair?.[1] ? "pair-write" : null;
       if (scope && options.productRate && (inviteClaim || digest)) {

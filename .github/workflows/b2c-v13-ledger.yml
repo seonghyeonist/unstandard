@@ -1,0 +1,67 @@
+name: B2C V13 synthetic ledger
+on:
+  push:
+    branches: [pivot/p7-p9-recovery]
+permissions:
+  actions: read
+  contents: read
+env:
+  SCRIPT: apps/b2c/ops/recovery/v13-ledger.sh
+jobs:
+  runner:
+    if: github.repository == 'seonghyeonist/unstandard' && contains(github.event.head_commit.message, '[v13-ledger]')
+    strategy:
+      fail-fast: true
+      matrix:
+        role: [A, B]
+    name: v13-${{ matrix.role }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - if: matrix.role == 'A'
+        env:
+          V13_DUMMY: local-only
+        run: bash "$SCRIPT" A
+      - if: matrix.role == 'B'
+        run: bash "$SCRIPT" B
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.SIGNAL }}
+          path: v13-signal.txt
+          if-no-files-found: error
+          retention-days: 1
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash "$SCRIPT" wait-${{ matrix.role }}
+      - if: matrix.role == 'B'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.SIGNAL }}
+          path: v13-signal.txt
+          if-no-files-found: error
+          retention-days: 1
+  ledger:
+    if: github.repository == 'seonghyeonist/unstandard' && contains(github.event.head_commit.message, '[v13-ledger]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash "$SCRIPT" race
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.SIGNAL }}
+          path: v13-signal.txt
+          if-no-files-found: error
+          retention-days: 1
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash "$SCRIPT" retry
+      - if: always()
+        run: docker rm -fv v13-pg
