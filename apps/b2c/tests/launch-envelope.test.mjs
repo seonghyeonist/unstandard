@@ -12,7 +12,8 @@ function fixture() {
   const root={id:"br-fixture",project_id:project.id,primary:true,default:true,name:"main",created_at:new Date(start+1000).toISOString(),
     annotations:plan.branch.annotations};
   const endpoint={id:"ep-fixture",created_at:new Date(start+1200).toISOString(),project_id:project.id,branch_id:root.id,type:"read_write",
-    ...plan.default_endpoint_settings,group:{size:{min:1,max:1},allow_readable_secondaries:false,computes:[{role:"read_write"}]}};
+    ...plan.default_endpoint_settings,group:{size:{min:1,max:1},allow_readable_secondaries:false,
+      computes:[{role:"read_write",created_at:new Date(start+1200).toISOString()}]}};
   const annotationTime=new Date(start+1000).toISOString();
   const annotations={[root.id]:{object:{type:"console/branch",id:root.id},
     value:plan.branch.annotations,created_at:annotationTime,updated_at:annotationTime}};
@@ -63,7 +64,8 @@ test("fresh Launch readback must independently match project, quota, root, and c
 });
 test("restore compute readback rejects replicas, duplicate branches, extra endpoints and unknown groups",()=>{
   const {project,branches,endpoints}=fixture();
-  const restore={...endpoints[0],id:"ep-restore",branch_id:"br-restore"};
+  const restore={...endpoints[0],id:"ep-restore",branch_id:"br-restore",created_at:new Date(start+3600000).toISOString(),
+    group:{...endpoints[0].group,computes:[{role:"read_write",created_at:new Date(start+3600000).toISOString()}]}};
   const ids=[branches[0].id,"br-restore"];
   assert.deepEqual(assertLaunchEndpoints(project.id,ids,[...endpoints,restore],"launch"),["ep-fixture","ep-restore"]);
   assert.throws(()=>assertLaunchEndpoints(project.id,ids,[...endpoints,restore],"free"),/launch_endpoint/);
@@ -73,11 +75,24 @@ test("restore compute readback rejects replicas, duplicate branches, extra endpo
     assert.throws(()=>assertLaunchEndpoints(project.id,ids,bad,"launch"),/launch_endpoint/);
 });
 
-test("initial compute must have its own UTC creation receipt in the five-minute reservation",()=>{
+test("initial endpoint must have its own UTC creation receipt in the five-minute reservation",()=>{
   for (const stamp of [undefined, null, "2026-12-25T05:00:00", new Date(start-1).toISOString(),
       new Date(start+300000).toISOString()]) {
     const f=fixture();
     f.endpoints[0].created_at=stamp;
     assert.throws(()=>assertLaunchInitial(reservation,f),/launch_endpoint_unconfirmed/);
   }
+});
+
+test("underlying initial compute binding must also have its own UTC creation receipt",()=>{
+  for (const stamp of [undefined, null, "2026-12-25T05:00:00", "2026-12-25T05:00:00+09:00",
+      new Date(start-1).toISOString(), new Date(start+300000).toISOString()]) {
+    const f=fixture();
+    f.endpoints[0].group.computes[0].created_at=stamp;
+    assert.throws(()=>assertLaunchInitial(reservation,f),/launch_endpoint_unconfirmed/);
+  }
+  const f=fixture();
+  // Provider timestamps can have only second precision or use a UTC offset.
+  f.endpoints[0].group.computes[0].created_at="2026-12-25T05:00:02+00:00";
+  assert.equal(assertLaunchInitial(reservation,f).projectId,"synthetic-fixture");
 });
