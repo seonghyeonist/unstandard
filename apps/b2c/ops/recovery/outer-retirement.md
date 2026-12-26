@@ -57,8 +57,7 @@ validate independent sightings. Repeated reads here are from one executor.
 
 Install outer-claims.sql once in a dedicated independent PG17 database with
 synchronous durability. Use a separate owner, an INSERT-only writer with
-schema USAGE, and independent readback. Pass a dedicated node-postgres Pool
-with TLS verification and autocommit. Never reuse the product or control DB.
+schema USAGE, and independent readback. Never reuse the product or control DB. V22 replaces the external caller-supplied Pool with a dedicated pinned journal described below.
 A target ID remains consumed across re-signing. Lost acknowledgements require
 read-only reconciliation. A 204 is provisional. A missing detail and empty
 list still require independent access denial and billing proof. No automatic
@@ -67,3 +66,13 @@ registry deletion is authorized by this manifest.
 Reproduce offline from apps/b2c with node --test tests/outer-retirement.test.mjs.
 Use npm run test:db only in disposable loopback CI. The PG fixture uses the
 disposable DB owner and tests concurrency, not production role separation.
+
+## V22 external journal connection gate — NOT ARMED
+
+The executor now accepts `journalTrust` with exactly `host, port, database, user, role, caSha256` and a separate private `journalCredentials` containing exactly `ca` (single CA certificate PEM) and `password`. Obtain trust pins independently from the deployment's original provider evidence; do not derive pins from a caller-supplied URI or an unverified received certificate. The CA pin is the lowercase SHA-256 fingerprint of the DER certificate, without separators. If connection username and SQL role differ (e.g. a provider proxy login), both the connection username and actual SQL role must be independently known and pinned. No connection string, TLS options, custom identity callback, caller Pool, environment overrides, or implicit credentials are accepted.
+
+`outer-journal.mjs` creates its own dedicated node-postgres 8.23.1 Pool. Verification requires an authenticated TLS 1.2/1.3 frontend socket with the pinned CA and correct peer hostname, and an authenticated PG17 backend session reporting TLS and synchronous_commit=on/fsync=on, primary/writable status, the exact database and same current/session login role, no role memberships or elevated role flags, separate journal schema/table ownership, INSERT-only grants and durable exact primary keys. A proxy that cannot show backend TLS evidence fails closed; successful TLS to a proxy alone is not proof of the backend. Never turn off verification or substitute administrative SET ROLE test evidence.
+
+Before any provider action, perform a verified journal transaction. Each claim and observation uses its own checked-out client with an initially idle transaction state, BEGIN, session checks, one exact INSERT, COMMIT, and confirmed idle state. This binds the evidence and the INSERT to the same backend even with transaction routing; no enclosing transaction or Pool.query is accepted for actual execution. A lost acknowledgement never returns CAS=true. The connection is discarded rather than recycled. Use independently provisioned read-only observer evidence, and verify outside scheduling, cost, registry cleanup and exact provider operations separately. The existing PG17 loopback test exercises shared raw INSERT statements and uniqueness only; mocked test fixtures establish fail-closed code behavior, not live authenticated PostgreSQL or provider P0 PASS.
+
+References: https://node-postgres.com/features/ssl (connection string TLS options can override the supplied SSL object), https://node-postgres.com/apis/client (transaction status), https://www.postgresql.org/docs/17/monitoring-stats.html (pg_stat_ssl).

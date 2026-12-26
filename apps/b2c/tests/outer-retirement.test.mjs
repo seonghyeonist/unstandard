@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {generateKeyPairSync,createHash,sign} from "node:crypto";
 import test from "node:test";
+import {journalCredentials,journalTrust,mockJournal} from "./outer-journal-fixture.mjs";
 import {canonical,OUTER_WORKSPACE,verifyManifest,outerReadAdapter,inspectOuter,outerRetirementStep} from "../ops/recovery/outer-retirement.mjs";
 
 const start="2026-12-25T00:00:00.000Z", deadline="2026-12-26T00:00:00.000Z";
@@ -208,11 +209,32 @@ test("external transport uses only exact signed target and distinct keys, 204 is
     writes.push([raw,opts.method,opts.redirect,opts.headers.authorization]);
     return new Response(null,{status:204});
   });
-  const pool={connect(){},query:async()=>({command:"INSERT",rowCount:1})};
-  const opts={...runStep(f).options,pool,readKey:"fixture-read",deleteKey:"fixture-write"};
+  const journal=mockJournal(ctx);
+  const opts={...runStep(f).options,journalTrust,journalCredentials,readKey:"fixture-read",deleteKey:"fixture-write"};
+  await assert.rejects(retireOne({...opts,pool:{query(){},connect(){}}}),/preflight/);
+  await assert.rejects(retireOne({...opts,journalTrust:undefined}),/preflight/);
   await assert.rejects(retireOne({...opts,deleteKey:opts.readKey}),/preflight/);
   const result=await retireOne(opts);
   assert.equal(result.action.state,"delete-requested-unconfirmed");
   assert.equal(result.finalProof,false);
+  assert.equal(journal.calls.at(-1).sql,"COMMIT");
+  assert.ok(journal.calls.some(c=>c.sql.startsWith("INSERT INTO outer_guard.claims")));
   assert.deepEqual(writes,[["https://api.render.com/v1/services/"+services[0].id,"DELETE","error","Bearer fixture-write"]]);
+});
+
+test("external executor never reaches Render DELETE when journal COMMIT acknowledgement is lost",async ctx=>{
+  const {retireOne}=await import("../ops/recovery/outer-executor.mjs");
+  const f=fixture(),writes=[];
+  ctx.mock.method(Date,"now",()=>now);
+  ctx.mock.method(globalThis,"fetch",async(raw,opts)=>{
+    if(opts.method==="GET")return f.read(raw,opts);
+    writes.push(raw);
+    return new Response(null,{status:204});
+  });
+  const journal=mockJournal(ctx,{lostCommitAfterInsert:true});
+  await assert.rejects(retireOne({...runStep(f).options,journalTrust,journalCredentials,
+    readKey:"fixture-read",deleteKey:"fixture-write"}),/outer_journal_unconfirmed/);
+  assert.equal(writes.length,0);
+  assert.equal(journal.calls.filter(c=>c.sql.startsWith("INSERT INTO outer_guard.claims")).length,1);
+  assert.equal(journal.calls.at(-1).sql,"COMMIT");
 });
