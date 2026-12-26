@@ -47,16 +47,43 @@ try {
   writerUrl.username=writer;writerUrl.password=fixturePassword;
   writerClient=new pg.Client({connectionString:writerUrl.href,ssl:false});
   await writerClient.connect();
-  const {rows:[proof]}=await writerClient.query(journalProofSql);
+  async function readProof(){
+    await writerClient.query("BEGIN");
+    try {
+      await writerClient.query("SET LOCAL search_path TO pg_catalog");
+      const {rows:[proof]}=await writerClient.query(journalProofSql);
+      await writerClient.query("COMMIT");
+      return proof;
+    } catch(err){await writerClient.query("ROLLBACK");throw err;}
+  }
+  const proof=await readProof();
   assert.equal(proof.database,db);assert.equal(proof.role,writer);assert.equal(proof.session_role,writer);
-  for(const key of ["pg17","durable","writable","restricted_role","no_memberships","journal_acl"])
+  for(const key of ["pg17","trusted_path","durable","writable","restricted_role","no_memberships","journal_acl"])
     assert.equal(proof[key],true,key);
   assert.equal(proof.backend_tls,false);
   // A column-level privilege must be caught even without table-level SELECT.
   await a.query("GRANT SELECT (target) ON outer_guard.claims TO "+writer);
-  assert.equal((await writerClient.query(journalProofSql)).rows[0].journal_acl,false);
+  assert.equal((await readProof()).journal_acl,false);
   await a.query("REVOKE SELECT (target) ON outer_guard.claims FROM "+writer);
-  assert.equal((await writerClient.query(journalProofSql)).rows[0].journal_acl,true);
+  assert.equal((await readProof()).journal_acl,true);
+  // An altered table must never masquerade as the durable claim contract.
+  for(const [alter,revert] of [
+    ["CREATE RULE fixture_rule AS ON INSERT TO outer_guard.claims DO INSTEAD NOTHING","DROP RULE fixture_rule ON outer_guard.claims"],
+    ["CREATE TABLE outer_guard.fixture_child () INHERITS (outer_guard.claims)","DROP TABLE outer_guard.fixture_child"],
+    ["ALTER TABLE outer_guard.claims ALTER COLUMN target TYPE varchar(64)","ALTER TABLE outer_guard.claims ALTER COLUMN target TYPE text"],
+    ["ALTER TABLE outer_guard.claims ALTER COLUMN claimed_at SET DEFAULT now()","ALTER TABLE outer_guard.claims ALTER COLUMN claimed_at SET DEFAULT clock_timestamp()"],
+  ]) {
+    await a.query(alter);
+    assert.equal((await readProof()).journal_acl,false);
+    await a.query(revert);
+    assert.equal((await readProof()).journal_acl,true);
+  }
+  await a.query("CREATE FUNCTION outer_guard.fixture_trigger() RETURNS trigger LANGUAGE plpgsql AS $ BEGIN RETURN NEW; END; $");
+  await a.query("CREATE TRIGGER fixture_trigger BEFORE INSERT ON outer_guard.claims FOR EACH ROW EXECUTE FUNCTION outer_guard.fixture_trigger()");
+  assert.equal((await readProof()).journal_acl,false);
+  await a.query("DROP TRIGGER fixture_trigger ON outer_guard.claims");
+  await a.query("DROP FUNCTION outer_guard.fixture_trigger()");
+  assert.equal((await readProof()).journal_acl,true);
   const guards=[fixtureGuard(a),fixtureGuard(b)];
   const action={id:"srv-"+"a".repeat(20),manifestHash:"b".repeat(64),gateHash:"c".repeat(64)};
   const results=await Promise.all(guards.map(g=>g.claim(action)));

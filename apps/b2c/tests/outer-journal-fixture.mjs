@@ -29,14 +29,15 @@ export function mockJournal(ctx,faults={}){
     client.query=async(sql,params)=>{
       calls.push({sql,params});
       if(sql==="BEGIN"){status="T";return {command:"BEGIN"};}
+      if(sql==="SET LOCAL search_path TO pg_catalog")return {command:"SET"};
       if(sql==="COMMIT"){
         if(faults.lostCommit||(faults.lostCommitAfterInsert&&inserted))throw Error("mock connection lost");
         status=faults.commitState??"I";
         return {command:faults.commitCommand??"COMMIT"};
       }
-      if(sql.startsWith("SELECT current_database()")){
+      if(sql.startsWith("SELECT pg_catalog.current_database()")){
         const row={database:journalTrust.database,role:journalTrust.role,session_role:journalTrust.role,
-          pg17:true,durable:true,writable:true,backend_tls:true,restricted_role:true,no_memberships:true,journal_acl:true,
+          pg17:true,trusted_path:true,durable:true,writable:true,backend_tls:true,restricted_role:true,no_memberships:true,journal_acl:true,
           ...faults.proof};
         return {command:"SELECT",rows:[row],rowCount:1};
       }

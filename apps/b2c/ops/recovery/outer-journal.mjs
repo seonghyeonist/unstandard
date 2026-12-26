@@ -75,19 +75,31 @@ export const journalStatements=Object.freeze({
   absent:"INSERT INTO outer_guard.observations(target,manifest,proof) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING",
 });
 export const journalProofSql=[
-  "SELECT current_database() AS database, current_user::text AS role, session_user::text AS session_role,",
+  "SELECT pg_catalog.current_database() AS database, current_user::text AS role, session_user::text AS session_role,",
   "(pg_catalog.current_setting('server_version_num')::integer BETWEEN 170000 AND 179999) AS pg17,",
+  "(pg_catalog.current_setting('search_path')='pg_catalog') AS trusted_path,",
   "(pg_catalog.current_setting('synchronous_commit')='on' AND pg_catalog.current_setting('fsync')='on') AS durable,",
   "(NOT pg_catalog.pg_is_in_recovery() AND pg_catalog.current_setting('transaction_read_only')='off') AS writable,",
   "(ssl.ssl IS TRUE AND ssl.version IN ('TLSv1.2','TLSv1.3')) AS backend_tls,",
   "(r.rolcanlogin AND NOT (r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls)) AS restricted_role,",
   "(NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members m WHERE m.member=r.oid)) AS no_memberships,",
-  "COALESCE((SELECT count(*)=2 AND bool_and(",
+  "COALESCE((SELECT pg_catalog.count(*)=2 AND pg_catalog.bool_and(",
   "c.relkind='r' AND c.relpersistence='p' AND NOT c.relrowsecurity AND c.relowner=n.nspowner AND c.relowner<>r.oid",
+  "AND NOT c.relispartition",
+  "AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite w WHERE w.ev_class=c.oid)",
+  "AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t WHERE t.tgrelid=c.oid)",
+  "AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhrelid=c.oid OR i.inhparent=c.oid)",
+  "AND ARRAY(SELECT a.attname::text||':'||pg_catalog.format_type(a.atttypid,a.atttypmod)||':'||a.attnotnull::text||':'||a.attidentity::text||':'||a.attgenerated::text",
+  "FROM pg_catalog.pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum)=",
+  "CASE c.relname WHEN 'claims' THEN ARRAY['target:text:true::','manifest:text:true::','gate:text:true::','claimed_at:timestamp with time zone:true::']::text[]",
+  "ELSE ARRAY['target:text:true::','manifest:text:true::','proof:text:true::','observed_at:timestamp with time zone:true::']::text[] END",
+  "AND (SELECT pg_catalog.count(*)=1 AND pg_catalog.bool_and(a.attname=CASE c.relname WHEN 'claims' THEN 'claimed_at' ELSE 'observed_at' END",
+  "AND pg_catalog.pg_get_expr(d.adbin,d.adrelid) IN ('clock_timestamp()','pg_catalog.clock_timestamp()'))",
+  "FROM pg_catalog.pg_attrdef d JOIN pg_catalog.pg_attribute a ON a.attrelid=d.adrelid AND a.attnum=d.adnum WHERE d.adrelid=c.oid)",
   "AND pg_catalog.has_schema_privilege(n.oid,'USAGE') AND NOT pg_catalog.has_schema_privilege(n.oid,'CREATE')",
   "AND pg_catalog.has_table_privilege(c.oid,'INSERT')",
   "AND NOT pg_catalog.has_table_privilege(c.oid,'INSERT WITH GRANT OPTION, SELECT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER, MAINTAIN')",
-  "AND NOT pg_catalog.has_any_column_privilege(c.oid,'SELECT, UPDATE, REFERENCES')",
+  "AND NOT pg_catalog.has_any_column_privilege(c.oid,'INSERT WITH GRANT OPTION, SELECT, UPDATE, REFERENCES')",
   "AND EXISTS (SELECT 1 FROM pg_catalog.pg_constraint pk WHERE pk.conrelid=c.oid AND pk.contype='p' AND pk.convalidated AND NOT pk.condeferrable",
   "AND ARRAY(SELECT a.attname::text FROM pg_catalog.unnest(pk.conkey) WITH ORDINALITY k(attnum,ord)",
   "JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attnum=k.attnum ORDER BY k.ord)=",
@@ -97,7 +109,7 @@ export const journalProofSql=[
   "FROM pg_catalog.pg_roles r LEFT JOIN pg_catalog.pg_stat_ssl ssl ON ssl.pid=pg_catalog.pg_backend_pid()",
   "WHERE r.rolname=current_user"
 ].join("\n");
-const checks=["pg17","durable","writable","backend_tls","restricted_role","no_memberships","journal_acl"];
+const checks=["pg17","trusted_path","durable","writable","backend_tls","restricted_role","no_memberships","journal_acl"];
 function assertProof(result,pin){
   const row=result?.rows?.[0];
   if(result?.command!=="SELECT"||result.rowCount!==1||result.rows.length!==1||
@@ -121,6 +133,8 @@ export function postgresGuard(trust,credentials){
       client=await pool.connect();
       assertClient(client,pin);
       if((await client.query("BEGIN")).command!=="BEGIN") unconfirmed();
+      assertState(client,"T");
+      if((await client.query("SET LOCAL search_path TO pg_catalog")).command!=="SET") unconfirmed();
       assertState(client,"T");
       assertProof(await client.query(journalProofSql),pin);
       assertState(client,"T");

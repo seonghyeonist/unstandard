@@ -29,14 +29,14 @@ test("explicit journal transaction commits before returning claim and never uses
     assert.equal(await guard.claim(target),true);
     assert.equal(await guard.markAbsent(target.manifestHash,target.id,"d".repeat(64)),true);
     assert.deepEqual(f.calls.map(c=>c.sql.split("\n")[0]),[
-      "BEGIN","SELECT current_database() AS database, current_user::text AS role, session_user::text AS session_role,","COMMIT",
-      "BEGIN","SELECT current_database() AS database, current_user::text AS role, session_user::text AS session_role,",
+      "BEGIN","SET LOCAL search_path TO pg_catalog","SELECT pg_catalog.current_database() AS database, current_user::text AS role, session_user::text AS session_role,","COMMIT",
+      "BEGIN","SET LOCAL search_path TO pg_catalog","SELECT pg_catalog.current_database() AS database, current_user::text AS role, session_user::text AS session_role,",
       journalStatements.claim,"COMMIT",
-      "BEGIN","SELECT current_database() AS database, current_user::text AS role, session_user::text AS session_role,",
+      "BEGIN","SET LOCAL search_path TO pg_catalog","SELECT pg_catalog.current_database() AS database, current_user::text AS role, session_user::text AS session_role,",
       journalStatements.absent,"COMMIT",
     ]);
-    assert.deepEqual(f.calls[5].params,[target.id,target.manifestHash,target.gateHash]);
-    assert.ok(f.calls[1].sql.includes("pg_catalog.pg_stat_ssl")&&f.calls[1].sql.includes("pg_catalog.pg_constraint"));
+    assert.deepEqual(f.calls[7].params,[target.id,target.manifestHash,target.gateHash]);
+    assert.ok(f.calls[2].sql.includes("pg_catalog.pg_stat_ssl")&&f.calls[2].sql.includes("pg_catalog.pg_constraint")&&f.calls[2].sql.includes("pg_catalog.pg_inherits"));
     assert.deepEqual(f.releases,[true,true,true]);
     assert.ok(f.options.every(o=>o.host===journalTrust.host&&o.ca===journalCredentials.ca&&
       o.rejectUnauthorized&&o.minVersion==="TLSv1.2"&&o.noConnectionString));
@@ -62,7 +62,7 @@ for(const [name,faults] of [
   ["wrong backend database",{proof:{database:"other"}}],["role changed",{proof:{role:"postgres"}}],
   ["different session user",{proof:{session_role:"postgres"}}],["backend TLS unavailable",{proof:{backend_tls:false}}],
   ["synchronous durability disabled",{proof:{durable:false}}],["read-only replica",{proof:{writable:false}}],
-  ["wrong PG version",{proof:{pg17:false}}],["admin role",{proof:{restricted_role:false}}],
+  ["wrong PG version",{proof:{pg17:false}}],["unsafe search path",{proof:{trusted_path:false}}],["admin role",{proof:{restricted_role:false}}],
   ["role memberships",{proof:{no_memberships:false}}],["journal privileges or PK mismatch",{proof:{journal_acl:false}}],
   ["missing backend proof",{proof:{backend_tls:undefined}}]
 ]){
