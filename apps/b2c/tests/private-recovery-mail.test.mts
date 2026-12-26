@@ -97,3 +97,14 @@ test("a replacement mount path cannot reserve or send, even with a matching mani
     await rm(root, {recursive: true, force: true});
   }
 });
+
+test("the approved recipient and recovery payload survive mutation during reservation", async () => {
+  const pending = {...mail};
+  const sent: unknown[] = [];
+  const guard = oneRecoveryMail(to, async message => { sent.push(message); }, async () => {
+    Object.assign(pending, {to: "other@example.test", id: "replaced", kind: "purchase", url: "https://other.example.test/"});
+  });
+  await guard.sink(pending);
+  assert.deepEqual(sent, [mail]);
+  assert.deepEqual(guard.counts(), {attempts: 1, accepted: 1});
+});

@@ -87,7 +87,9 @@ export async function openRecoveryLedger(path: string, scope: LedgerScope) {
 export function oneRecoveryMail(inbox: string, send: MailSink, reserve: () => Promise<void>) {
   let attempts = 0;
   let accepted = 0;
-  const sink: MailSink = async message => {
+  const sink: MailSink = async ({id, to, url, kind}) => {
+    // Reserve asynchronously only after capturing the exact reviewed envelope.
+    const message = Object.freeze({id, to, url, kind});
     if (message.to !== inbox) throw new Error("private_recovery_mail_recipient_mismatch");
     // The synthetic purchase-index job must complete without sending a purchase notice.
     if (message.kind === "purchase") return;

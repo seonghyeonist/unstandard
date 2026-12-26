@@ -80,7 +80,9 @@ export function assertLaunchInitial(reservation, readback) {
   // A marker is mutable and never proves provenance. Require the separate signed
   // create receipt, creator/permissions and SQL zero-data seed evidence elsewhere.
   const endpointIds=assertLaunchEndpoints(p.id,[root.id],endpoints,plan);
-  if (endpointIds.length!==1) throw Error("launch_endpoint_unconfirmed");
+  // Only the initial compute must be inside the creation reservation.
+  // A later restore uses assertLaunchEndpoints with its own provenance check.
+  if (endpointIds.length!==1 || !inCreation(endpoints[0].created_at,reservation.start)) throw Error("launch_endpoint_unconfirmed");
   return {projectId:p.id,rootBranchId:root.id,endpointIds};
 }
 

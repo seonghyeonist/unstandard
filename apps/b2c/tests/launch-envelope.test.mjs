@@ -11,7 +11,7 @@ function fixture() {
   const project={...plan,id:"synthetic-fixture",created_at:new Date(start+1000).toISOString()};
   const root={id:"br-fixture",project_id:project.id,primary:true,default:true,name:"main",created_at:new Date(start+1000).toISOString(),
     annotations:plan.branch.annotations};
-  const endpoint={id:"ep-fixture",project_id:project.id,branch_id:root.id,type:"read_write",
+  const endpoint={id:"ep-fixture",created_at:new Date(start+1200).toISOString(),project_id:project.id,branch_id:root.id,type:"read_write",
     ...plan.default_endpoint_settings,group:{size:{min:1,max:1},allow_readable_secondaries:false,computes:[{role:"read_write"}]}};
   const annotationTime=new Date(start+1000).toISOString();
   const annotations={[root.id]:{object:{type:"console/branch",id:root.id},
@@ -71,4 +71,13 @@ test("restore compute readback rejects replicas, duplicate branches, extra endpo
     [...endpoints,{...restore,id:"ep-fixture"}],[...endpoints,{...restore,branch_id:ids[0]}],
     [...endpoints,restore,{...restore,id:"ep-extra"}]])
     assert.throws(()=>assertLaunchEndpoints(project.id,ids,bad,"launch"),/launch_endpoint/);
+});
+
+test("initial compute must have its own UTC creation receipt in the five-minute reservation",()=>{
+  for (const stamp of [undefined, null, "2026-12-25T05:00:00", new Date(start-1).toISOString(),
+      new Date(start+300000).toISOString()]) {
+    const f=fixture();
+    f.endpoints[0].created_at=stamp;
+    assert.throws(()=>assertLaunchInitial(reservation,f),/launch_endpoint_unconfirmed/);
+  }
 });
