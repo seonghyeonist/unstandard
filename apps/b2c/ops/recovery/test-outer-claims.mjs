@@ -78,7 +78,7 @@ try {
     await a.query(revert);
     assert.equal((await readProof()).journal_acl,true);
   }
-  await a.query("CREATE FUNCTION outer_guard.fixture_trigger() RETURNS trigger LANGUAGE plpgsql AS $ BEGIN RETURN NEW; END; $");
+  await a.query("CREATE FUNCTION outer_guard.fixture_trigger() RETURNS trigger LANGUAGE plpgsql AS $fixture$ BEGIN RETURN NEW; END; $fixture$");
   await a.query("CREATE TRIGGER fixture_trigger BEFORE INSERT ON outer_guard.claims FOR EACH ROW EXECUTE FUNCTION outer_guard.fixture_trigger()");
   assert.equal((await readProof()).journal_acl,false);
   await a.query("DROP TRIGGER fixture_trigger ON outer_guard.claims");
