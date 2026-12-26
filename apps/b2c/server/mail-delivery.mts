@@ -8,9 +8,12 @@ const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 
 // The notice-only transport never includes links.
 // Live reconciliation must keep working even if no delivery adapter is available.
-export async function createMailSink(env: NodeJS.ProcessEnv, live: boolean, request = fetch): Promise<MailSink> {
+export async function createMailSink(env: NodeJS.ProcessEnv, live: boolean, request = fetch,
+    observePrivateReceipt?: (id: string) => void): Promise<MailSink> {
+  if (observePrivateReceipt && (live || env.B2C_TEST_MAIL_TRANSPORT !== "resend-recovery"))
+    throw new Error("private_receipt_observer_scope_invalid");
   if (live ? env.B2C_LIVE_MAIL_CONFIRM === "deliver-b2c-live" : env.B2C_TEST_MAIL_TRANSPORT === "resend-recovery") {
-    return transactionalSink(env, live, request);
+    return transactionalSink(env, live, request, observePrivateReceipt);
   }
   if (live) return async () => { throw new Error("live_mail_disabled"); };
   const path = env.B2C_LOCAL_MAIL_SINK;
@@ -62,7 +65,8 @@ export async function createMailSink(env: NodeJS.ProcessEnv, live: boolean, requ
 }
 
 // Links are off by default. Only the worker needs the sending credential.
-function transactionalSink(env: NodeJS.ProcessEnv, live: boolean, request: typeof fetch): MailSink {
+function transactionalSink(env: NodeJS.ProcessEnv, live: boolean, request: typeof fetch,
+    observePrivateReceipt?: (id: string) => void): MailSink {
   const from = mailbox(live ? env.B2C_LIVE_MAIL_FROM : env.B2C_TEST_MAIL_FROM);
   const key = live ? env.B2C_LIVE_RESEND_KEY : env.B2C_TEST_RESEND_KEY;
   const inbox = mailbox(env.B2C_TEST_INBOX);
@@ -95,7 +99,15 @@ function transactionalSink(env: NodeJS.ProcessEnv, live: boolean, request: typeo
         body: JSON.stringify({from, to: [to], subject: (live ? "UNSTANDARD · " : "[UNSTANDARD TEST] ") + title,
           text: instructions + "\n\n" + url}),
       });
-      if (!response.ok || !uuid.test((await response.json())?.id)) throw new Error();
+      if (!response.ok) throw new Error();
+      const receipt = (await response.json())?.id;
+      if (!uuid.test(receipt)) throw new Error();
+      // Rehearsal observers receive only the validated provider delivery ID.
+      // No request headers, recipient, URL or response body are forwarded.
+      if (observePrivateReceipt) {
+        if (typeof receipt !== "string") throw new Error();
+        observePrivateReceipt(receipt);
+      }
     } catch {
       throw new Error("delivery_unconfirmed");
     }

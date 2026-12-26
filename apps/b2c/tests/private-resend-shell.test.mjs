@@ -10,6 +10,7 @@ const wrapper = fileURLToPath(new URL("../ops/rehearsal/private-resend-shell.sh"
 const run = "11111111-1111-4111-8111-111111111111";
 const origin = "https://unstandard-rehearsal-" + run.replaceAll("-", "") + ".onrender.com";
 const fakeKey = "re_DUMMY_SECRET_123";
+const fakeResendReceipt = "33333333-3333-4333-8333-333333333333";
 const fakeReceipt = origin + "/recover?lang=ko#token=DUMMY_RECEIPT_123";
 const keyPrompt = "Paste the temporary Resend Sending Access key";
 const receiptPrompt = "paste its complete recovery URL";
@@ -19,12 +20,23 @@ set -eu
 printf '%s\\n' "SHOULD_NOT_LOG_$B2C_TEST_RESEND_KEY" >&2
 printf '%s\\n' "SHOULD_NOT_LOG_$B2C_TEST_RESEND_KEY"
 if [[ \${SIMULATE_FAIL:-} == 1 ]]; then exit 82; fi
-printf '%s\\n' '{"revision":"'$GITHUB_SHA'","resendAccepted":1,"waitingForPrivateInboxReceipt":true}'
+receipt_id='33333333-3333-4333-8333-333333333333'
+if [[ \${SIMULATE_BAD_RECEIPT:-} == 1 ]]; then receipt_id="$B2C_TEST_RESEND_KEY"; fi
+waiting='{"revision":"'$GITHUB_SHA'","resendAccepted":1,"providerReceiptId":"'$receipt_id'","waitingForPrivateInboxReceipt":true}'
+printf '%s\\n' "$waiting"
+if [[ \${SIMULATE_DUPLICATE_WAITING:-} == 1 ]]; then printf '%s\\n' "$waiting"; fi
 IFS= read -r receipt || exit 83
 [[ "$receipt" == "$B2C_ORIGIN/recover?lang=ko#token=DUMMY_RECEIPT_123" ]] || exit 84
 printf '%s\\n' "SHOULD_NOT_LOG_$receipt"
-printf '%s\\n' '{"revision":"'$GITHUB_SHA'","transport":"resend","resendAccepted":1,"privateReceiptClaimVerified":true,"simultaneousClaims":[200,404],"replay":404,"sameCard":true,"expiry":"separate-mock-fixture"}'
-printf '%s\\n' '{"revision":"'$GITHUB_SHA'","privateLoopbackClosed":true,"providerTeardownRequired":true}'
+closed='{"revision":"'$GITHUB_SHA'","privateLoopbackClosed":true,"providerTeardownRequired":true}'
+if [[ \${SIMULATE_EARLY_CLOSE:-} == 1 ]]; then printf '%s\\n' "$closed"; fi
+if [[ \${SIMULATE_MISMATCHED_RECEIPT:-} == 1 ]]; then receipt_id='44444444-4444-4444-8444-444444444444'; fi
+verified='{"revision":"'$GITHUB_SHA'","transport":"resend","resendAccepted":1,"providerReceiptId":"'$receipt_id'","privateReceiptClaimVerified":true,"simultaneousClaims":[200,404],"replay":404,"sameCard":true,"expiredAfter15m":404,"expiry":"same-fixture-clock-advanced-local-capture"}'
+printf '%s\\n' "$verified"
+if [[ \${SIMULATE_DUPLICATE_VERIFIED:-} == 1 ]]; then printf '%s\\n' "$verified"; fi
+printf '%s\\n' "$closed"
+if [[ \${SIMULATE_DUPLICATE_CLOSED:-} == 1 ]]; then printf '%s\\n' "$closed"; fi
+:
 `;
 
 async function terminal(overrides = {}) {
@@ -91,6 +103,7 @@ test("private provider Shell uses hidden input and accepts only the fake child's
   assert.equal(r.code, 0);
   assert.ok(r.keySent && r.receiptSent);
   assert.ok(r.output.includes("Actual receipt and same-card recovery verified"));
+  assert.ok(r.output.includes("Resend accepted receipt ID: " + fakeResendReceipt));
   assert.ok(!r.output.includes(fakeKey), "dummy key was not echoed");
   assert.ok(!r.output.includes(fakeReceipt), "dummy receipt was not echoed");
   assert.ok(!r.output.includes("SHOULD_NOT_LOG_"), "unrecognized child output was suppressed");
@@ -118,4 +131,17 @@ test("private provider Shell does not ask for receipt or claim success when dumm
   assert.ok(r.keySent && !r.receiptSent);
   assert.ok(!r.output.includes(fakeKey));
   assert.ok(!r.output.includes("Actual receipt and same-card recovery verified"));
+});
+
+
+test("private shell suppresses malformed provider receipts and refuses mismatched or out-of-order proof", {skip: process.platform !== "linux"}, async () => {
+  for (const flag of ["SIMULATE_BAD_RECEIPT", "SIMULATE_DUPLICATE_WAITING", "SIMULATE_EARLY_CLOSE",
+    "SIMULATE_MISMATCHED_RECEIPT", "SIMULATE_DUPLICATE_VERIFIED", "SIMULATE_DUPLICATE_CLOSED"]) {
+    const r = await terminal({[flag]: "1"});
+    assert.equal(r.code, 1, flag);
+    assert.ok(!r.output.includes("Actual receipt and same-card recovery verified"), flag);
+    assert.ok(!r.output.includes(fakeKey), flag);
+    assert.ok(!r.output.includes(fakeReceipt), flag);
+    if (flag === "SIMULATE_BAD_RECEIPT") assert.ok(!r.receiptSent && !r.output.includes("Resend accepted receipt ID:"), flag);
+  }
 });

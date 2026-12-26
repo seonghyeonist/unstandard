@@ -90,3 +90,36 @@ test("transactional links bind mode, recipient, origin and kind across retries",
     assert.ok((await calls[2].json()).text.includes("14 days"));
   }
 });
+
+
+test("rehearsal transactional receipt observer forwards only the exact provider UUID and redacts bad responses", async () => {
+  const origin = "https://fixture.example.test";
+  const settings = {...env, B2C_ORIGIN:origin, B2C_TEST_MAIL_TRANSPORT:"resend-recovery"};
+  const link = {...message, url:origin + "/recover?lang=ko#token=" + "x".repeat(43)};
+  const receipt = randomUUID();
+  const observed: unknown[] = [];
+  const record = (id: string) => { observed.push(id); };
+  const accepted = await createMailSink(settings, false, async () => Response.json({
+    id: receipt, other: "sensitive response body", link:link.url,
+  }), record);
+  await accepted(link);
+  assert.deepEqual(observed, [receipt]);
+  for (const response of [
+    Response.json({id: [receipt]}),
+    Response.json({id: receipt + "\nsecret"}),
+    Response.json({id: "not-a-uuid"}),
+    Response.json({id: receipt}, {status: 429}),
+    new Response("sensitive", {status: 200}),
+  ]) {
+    const bad = await createMailSink(settings, false, async () => response, record);
+    await assert.rejects(bad(link), {message: "delivery_unconfirmed"});
+  }
+  assert.deepEqual(observed, [receipt]);
+  await assert.rejects(createMailSink(env, false, async () => Response.json({id:receipt}), record),
+    /private_receipt_observer_scope_invalid/);
+  await assert.rejects(createMailSink({
+    B2C_PAYMENT_MODE: "live", NODE_ENV: "production", B2C_ORIGIN: "https://unstandard.app",
+    B2C_LIVE_MAIL_CONFIRM: "deliver-b2c-live", B2C_LIVE_MAIL_FROM: env.B2C_TEST_MAIL_FROM,
+    B2C_LIVE_RESEND_KEY: "fixture",
+  }, true, async () => Response.json({id:receipt}), record), /private_receipt_observer_scope_invalid/);
+});

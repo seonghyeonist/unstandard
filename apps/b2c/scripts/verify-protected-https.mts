@@ -65,6 +65,7 @@ async function verifyRecovery(origin: string) {
     assert.equal(original.status, 200);
     const messages: string[] = [];
     let mockPurchases = 0;
+    let providerReceiptId: string | undefined;
     const adapter = await createMailSink({
       B2C_PAYMENT_MODE: "sandbox", B2C_ORIGIN: origin, B2C_TEST_MAIL_TRANSPORT: "resend-recovery",
       B2C_TEST_MAIL_FROM: privateMail ? privateSender : "sender@example.invalid", B2C_TEST_INBOX: email,
@@ -77,7 +78,10 @@ async function verifyRecovery(origin: string) {
       else if (body.subject === "[UNSTANDARD TEST] 구매 확인") mockPurchases++;
       else throw new Error();
       return Response.json({id: randomUUID()});
-    });
+    }, privateMail ? id => {
+      if (providerReceiptId !== undefined) throw new Error("duplicate_provider_receipt");
+      providerReceiptId = id;
+    } : undefined);
     const onceOnly = privateMail ? oneRecoveryMail(email, adapter, reservePrivateMail!) : undefined;
     const sink = onceOnly?.sink ?? adapter;
     recoveryHandler = createAppHandler(repo, origin, {payment: createPaymentHandler(payment, origin), checkoutPaused: true});
@@ -96,13 +100,16 @@ async function verifyRecovery(origin: string) {
     stage = "worker";
     const work = await runPaymentJobs(db, payment, sink);
     assert.equal(work.retryable + work.exhausted, 0);
-    if (onceOnly) assert.deepEqual(onceOnly.counts(), {attempts: 1, accepted: 1});
+    if (onceOnly) {
+      assert.deepEqual(onceOnly.counts(), {attempts: 1, accepted: 1});
+      assert.ok(providerReceiptId, "provider_receipt_missing");
+    }
     else {
       assert.equal(messages.length, 1);
       assert.equal(mockPurchases, 1);
     }
     stage = "message";
-    if (privateMail) console.info(JSON.stringify({revision, resendAccepted: 1, waitingForPrivateInboxReceipt: true}));
+    if (privateMail) console.info(JSON.stringify({revision, resendAccepted: 1, providerReceiptId, waitingForPrivateInboxReceipt: true}));
     const link = new URL(privateMail ? await readPrivateReceipt(process.stdin) : messages[0].trim().split("\n").at(-1)!);
     if (link.username || link.password || link.origin !== origin || link.pathname + link.search !== "/recover?lang=ko" ||
         !/^#token=[a-zA-Z0-9_-]{43}$/.test(link.hash)) throw new Error();
@@ -126,23 +133,38 @@ async function verifyRecovery(origin: string) {
     assert.equal(replay.status, 404);
     assert.ok(!replay.headers.has("set-cookie"));
     assert.equal((await call(cardPath)).status, 401);
-    if (privateMail) {
-      console.info(JSON.stringify({revision, transport: "resend", resendAccepted: 1,
-        privateReceiptClaimVerified: true, simultaneousClaims: [200, 404], replay: 404, sameCard: true,
-        expiry: "separate-mock-fixture"}));
-      return;
-    }
     stage = "expiry";
     assert.equal((await call(requestPath, {email})).status, 202);
-    await runPaymentJobs(db, payment, sink);
-    assert.equal(messages.length, 2);
-    const next = new URL(messages[1].trim().split("\n").at(-1)!);
+    let expiryLink: string | undefined;
+    if (privateMail) {
+      // The second token is captured locally, never sent to Resend or printed.
+      // Test expiry through the same protected endpoint with the fixture clock.
+      const expiryWork = await runPaymentJobs(db, payment, async message => {
+        if (message.kind !== "recovery" || message.to !== email || expiryLink !== undefined)
+          throw new Error("private_expiry_capture_scope_invalid");
+        expiryLink = message.url;
+      });
+      assert.equal(expiryWork.retryable + expiryWork.exhausted, 0);
+      assert.deepEqual(onceOnly!.counts(), {attempts: 1, accepted: 1});
+      assert.ok(expiryLink, "private_expiry_capture_missing");
+    } else {
+      await runPaymentJobs(db, payment, sink);
+      assert.equal(messages.length, 2);
+      expiryLink = messages[1].trim().split("\n").at(-1)!;
+    }
+    const next = new URL(expiryLink);
     if (next.origin !== origin || next.pathname + next.search !== "/recover?lang=ko" ||
         !/^#token=[a-zA-Z0-9_-]{43}$/.test(next.hash) || next.hash === link.hash) throw new Error();
     advanceMs = 15 * 60_000 + 1;
     const expired = await call(claimPath, {token: next.hash.slice(7)});
     assert.equal(expired.status, 404);
     assert.ok(!expired.headers.has("set-cookie"));
+    if (privateMail) {
+      console.info(JSON.stringify({revision, transport: "resend", resendAccepted: 1, providerReceiptId,
+        privateReceiptClaimVerified: true, simultaneousClaims: [200, 404], replay: 404, sameCard: true,
+        expiredAfter15m: 404, expiry: "same-fixture-clock-advanced-local-capture"}));
+      return;
+    }
     console.info(JSON.stringify({revision, transport: "in-memory-resend-mock", externalDelivery: false,
       initialRequests: 2, initialMessages: 1, simultaneousClaims: [200, 404], expiredAfter15m: 404, wrongOrigin: 403, claim: 200, sameCard: true, replay: 404, anonymous: 401}));
   } catch (error) {
