@@ -22,6 +22,10 @@ printf '%s\\n' "SHOULD_NOT_LOG_$B2C_TEST_RESEND_KEY"
 if [[ \${SIMULATE_FAIL:-} == 1 ]]; then exit 82; fi
 receipt_id='33333333-3333-4333-8333-333333333333'
 if [[ \${SIMULATE_BAD_RECEIPT:-} == 1 ]]; then receipt_id="$B2C_TEST_RESEND_KEY"; fi
+accepted='{"revision":"'$GITHUB_SHA'","resendAccepted":1,"providerReceiptId":"'$receipt_id'"}'
+printf '%s\\n' "$accepted"
+if [[ \${SIMULATE_FAIL_AFTER_ACCEPT:-} == 1 ]]; then exit 85; fi
+if [[ \${SIMULATE_DUPLICATE_ACCEPTED:-} == 1 ]]; then printf '%s\\n' "$accepted"; fi
 waiting='{"revision":"'$GITHUB_SHA'","resendAccepted":1,"providerReceiptId":"'$receipt_id'","waitingForPrivateInboxReceipt":true}'
 printf '%s\\n' "$waiting"
 if [[ \${SIMULATE_DUPLICATE_WAITING:-} == 1 ]]; then printf '%s\\n' "$waiting"; fi
@@ -135,7 +139,7 @@ test("private provider Shell does not ask for receipt or claim success when dumm
 
 
 test("private shell suppresses malformed provider receipts and refuses mismatched or out-of-order proof", {skip: process.platform !== "linux"}, async () => {
-  for (const flag of ["SIMULATE_BAD_RECEIPT", "SIMULATE_DUPLICATE_WAITING", "SIMULATE_EARLY_CLOSE",
+  for (const flag of ["SIMULATE_BAD_RECEIPT", "SIMULATE_DUPLICATE_ACCEPTED", "SIMULATE_DUPLICATE_WAITING", "SIMULATE_EARLY_CLOSE",
     "SIMULATE_MISMATCHED_RECEIPT", "SIMULATE_DUPLICATE_VERIFIED", "SIMULATE_DUPLICATE_CLOSED"]) {
     const r = await terminal({[flag]: "1"});
     assert.equal(r.code, 1, flag);
@@ -144,4 +148,14 @@ test("private shell suppresses malformed provider receipts and refuses mismatche
     assert.ok(!r.output.includes(fakeReceipt), flag);
     if (flag === "SIMULATE_BAD_RECEIPT") assert.ok(!r.receiptSent && !r.output.includes("Resend accepted receipt ID:"), flag);
   }
+});
+
+
+test("known provider acceptance survives later worker failure without requesting another receipt", {skip: process.platform !== "linux"}, async () => {
+  const r = await terminal({SIMULATE_FAIL_AFTER_ACCEPT: "1"});
+  assert.equal(r.code, 1);
+  assert.ok(r.keySent && !r.receiptSent);
+  assert.ok(r.output.includes("Resend accepted receipt ID: " + fakeResendReceipt));
+  assert.ok(!r.output.includes("Actual receipt and same-card recovery verified"));
+  assert.ok(!r.output.includes(fakeKey) && !r.output.includes(fakeReceipt));
 });

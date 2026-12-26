@@ -81,6 +81,8 @@ async function verifyRecovery(origin: string) {
     }, privateMail ? id => {
       if (providerReceiptId !== undefined) throw new Error("duplicate_provider_receipt");
       providerReceiptId = id;
+      // Preserve a known provider receipt even if later app assertions fail.
+      console.info(JSON.stringify({revision, resendAccepted: 1, providerReceiptId}));
     } : undefined);
     const onceOnly = privateMail ? oneRecoveryMail(email, adapter, reservePrivateMail!) : undefined;
     const sink = onceOnly?.sink ?? adapter;
@@ -153,7 +155,7 @@ async function verifyRecovery(origin: string) {
       expiryLink = messages[1].trim().split("\n").at(-1)!;
     }
     const next = new URL(expiryLink);
-    if (next.origin !== origin || next.pathname + next.search !== "/recover?lang=ko" ||
+    if (next.username || next.password || next.origin !== origin || next.pathname + next.search !== "/recover?lang=ko" ||
         !/^#token=[a-zA-Z0-9_-]{43}$/.test(next.hash) || next.hash === link.hash) throw new Error();
     advanceMs = 15 * 60_000 + 1;
     const expired = await call(claimPath, {token: next.hash.slice(7)});

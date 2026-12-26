@@ -73,9 +73,9 @@ pid=${MAIL_FIXTURE_PID:-}
 [[ -n $pid && -v MAIL_FIXTURE[0] && -v MAIL_FIXTURE[1] ]] || fail "private_mail_fixture_launch_failed"
 exec {output}<&"${MAIL_FIXTURE[0]}"
 exec {input}>&"${MAIL_FIXTURE[1]}"
-waiting_prefix='{"revision":"'${GITHUB_SHA}'","resendAccepted":1,"providerReceiptId":"'
-waiting_suffix='","waitingForPrivateInboxReceipt":true}'
-receipt_id= verified=
+accepted_prefix='{"revision":"'${GITHUB_SHA}'","resendAccepted":1,"providerReceiptId":"'
+accepted_suffix='"}'
+receipt_id= waiting= verified=
 closed='{"revision":"'${GITHUB_SHA}'","privateLoopbackClosed":true,"providerTeardownRequired":true}'
 receipt_prompted=0
 receipt_verified=0
@@ -91,16 +91,20 @@ while :; do
     (( read_status == 1 )) || fail "private_mail_fixture_timeout_do_not_retry"
     break
   fi
-  if [[ $line == "$waiting_prefix"*"$waiting_suffix" ]]; then
-    [[ $receipt_prompted == 0 && $loopback_closed == 0 ]] || fail "private_mail_duplicate_receipt_prompt"
-    receipt_id=${line#"$waiting_prefix"}
-    receipt_id=${receipt_id%"$waiting_suffix"}
-    [[ $receipt_id =~ ^[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$ ]] ||
+  if [[ $line == "$accepted_prefix"*"$accepted_suffix" ]]; then
+    [[ -z $receipt_id && $receipt_prompted == 0 && $loopback_closed == 0 ]] ||
+      fail "private_mail_duplicate_provider_receipt"
+    receipt_id=${line#"$accepted_prefix"}
+    receipt_id=${receipt_id%"$accepted_suffix"}
+    [[ ${#receipt_id} == 36 && $receipt_id =~ ^[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$ ]] ||
       fail "private_mail_provider_receipt_invalid"
+    waiting='{"revision":"'${GITHUB_SHA}'","resendAccepted":1,"providerReceiptId":"'$receipt_id'","waitingForPrivateInboxReceipt":true}'
     verified='{"revision":"'${GITHUB_SHA}'","transport":"resend","resendAccepted":1,"providerReceiptId":"'$receipt_id'","privateReceiptClaimVerified":true,"simultaneousClaims":[200,404],"replay":404,"sameCard":true,"expiredAfter15m":404,"expiry":"same-fixture-clock-advanced-local-capture"}'
-    receipt_prompted=1
-    # This is a non-bearer provider message identifier, never the key or link.
+    # Preserve a known non-bearer ID even if a later worker assertion fails.
     printf 'Resend accepted receipt ID: %s\n' "$receipt_id"
+  elif [[ -n $waiting && $line == "$waiting" ]]; then
+    [[ $receipt_prompted == 0 && $loopback_closed == 0 ]] || fail "private_mail_duplicate_receipt_prompt"
+    receipt_prompted=1
     stty -echo || fail "private_mail_tty_echo_disable_failed"
     printf '%s' 'Open the actual approved Gmail message; paste its complete recovery URL (hidden), then Enter: ' >&2
     IFS= read -r -s -t 450 receipt || fail "private_mail_receipt_input_unavailable"

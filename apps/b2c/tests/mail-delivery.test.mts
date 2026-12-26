@@ -106,6 +106,7 @@ test("rehearsal transactional receipt observer forwards only the exact provider 
   assert.deepEqual(observed, [receipt]);
   for (const response of [
     Response.json({id: [receipt]}),
+    Response.json({id: receipt + "\n"}),
     Response.json({id: receipt + "\nsecret"}),
     Response.json({id: "not-a-uuid"}),
     Response.json({id: receipt}, {status: 429}),

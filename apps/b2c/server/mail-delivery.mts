@@ -101,13 +101,11 @@ function transactionalSink(env: NodeJS.ProcessEnv, live: boolean, request: typeo
       });
       if (!response.ok) throw new Error();
       const receipt = (await response.json())?.id;
+      if (observePrivateReceipt && (typeof receipt !== "string" || receipt.length !== 36)) throw new Error();
       if (!uuid.test(receipt)) throw new Error();
       // Rehearsal observers receive only the validated provider delivery ID.
       // No request headers, recipient, URL or response body are forwarded.
-      if (observePrivateReceipt) {
-        if (typeof receipt !== "string") throw new Error();
-        observePrivateReceipt(receipt);
-      }
+      if (observePrivateReceipt) observePrivateReceipt(receipt);
     } catch {
       throw new Error("delivery_unconfirmed");
     }
