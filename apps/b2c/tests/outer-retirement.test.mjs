@@ -42,7 +42,7 @@ function fixture(){
   let registryRecord={...registry,username:"metadata-not-secret"};
   const calls=[];
   const response=(value)=>value===null?new Response(null,{status:404}):Response.json(value);
-  const provider=outerReadAdapter(verifyManifest(signedManifest(),trust),"dummy-only",async(raw,opts)=>{
+  const read=async(raw,opts)=>{
     const url=new URL(raw);assert.equal(url.origin,"https://api.render.com");
     assert.equal(opts.method,"GET");assert.equal(opts.redirect,"error");calls.push(url.pathname+url.search);
     const path=url.pathname.replace(/^\/v1\//,"");
@@ -61,8 +61,9 @@ function fixture(){
     if(path==="registrycredentials")return response(registryRecord?[registryRecord]:[]);
     if(["postgres","key-value","workflows","blueprints","env-groups","build-sources","dedicated-ips"].includes(path))return response([]);
     throw Error("unexpected mock API");
-  });
-  return {provider,records,calls,clearDisk:()=>{diskRecord=null;},renameDisk:()=>{diskRecord={...diskRecord,serviceId:id("srv","9")};},
+  };
+  const provider=outerReadAdapter(verifyManifest(signedManifest(),trust),"dummy-only",read);
+  return {provider,read,records,calls,clearDisk:()=>{diskRecord=null;},renameDisk:()=>{diskRecord={...diskRecord,serviceId:id("srv","9")};},
     clearRegistry:()=>{registryRecord=null;}};
 }
 function runStep(f,patch={}){
@@ -161,4 +162,57 @@ test("full inventory page or 403 is not authoritative absence",async()=>{
   await assert.rejects(inspectOuter(scope,full,true),/outer_/);
   const denied=outerReadAdapter(scope,"dummy-only",async()=>new Response(null,{status:403}));
   await assert.rejects(inspectOuter(scope,denied,true),/outer_provider_read_unconfirmed/);
+});
+
+
+test("a CAS callback cannot rewrite the exact path or swap in a different signed gate",async()=>{
+  const r=runStep(fixture());
+  r.guard.claim=async action=>{
+    assert.throws(()=>{action.path="services/other";},TypeError);
+    Object.assign(r.options.gateEnvelope,gateFor(manifest,{executorId:"outside-another-runner"}));
+    return true;
+  };
+  await assert.rejects(r.step(),/outer_gate_changed/);
+  assert.equal(r.deletes.length,0);
+});
+
+test("clock rollback, non-numeric time and a sighting before creation fail closed",async()=>{
+  const times=[now,now-1];
+  for(const patch of [{clock:()=>times.shift()},{clock:()=>NaN},
+    {clock:()=>Date.parse(start),gateEnvelope:gateFor(manifest,{observedAt:start,expiresAt:"2026-12-25T00:05:00.000Z"})}]){
+    const r=runStep(fixture(),patch);
+    await assert.rejects(r.step(),/outer_clock_invalid|outer_gate_stale/);
+    assert.equal(r.deletes.length,0);
+  }
+});
+
+test("lost claim acknowledgement, denied reads, rate limits and provider faults never authorize a write",async()=>{
+  const lost=runStep(fixture());
+  lost.guard.claim=async()=>{throw Error("ack_lost");};
+  await assert.rejects(lost.step(),/ack_lost/);
+  assert.equal(lost.deletes.length,0);
+  for(const status of [401,403,429,500,503]){
+    const provider=outerReadAdapter(verifyManifest(signedManifest(),trust),"dummy",async()=>new Response(null,{status}));
+    const r=runStep(fixture(),{provider});
+    await assert.rejects(r.step(),/outer_provider_read_unconfirmed/);
+    assert.equal(r.deletes.length,0);
+  }
+});
+
+test("external transport uses only exact signed target and distinct keys, 204 is not proof",async ctx=>{
+  const {retireOne}=await import("../ops/recovery/outer-executor.mjs");
+  const f=fixture(),writes=[];
+  ctx.mock.method(Date,"now",()=>now);
+  ctx.mock.method(globalThis,"fetch",async(raw,opts)=>{
+    if(opts.method==="GET")return f.read(raw,opts);
+    writes.push([raw,opts.method,opts.redirect,opts.headers.authorization]);
+    return new Response(null,{status:204});
+  });
+  const pool={connect(){},query:async()=>({command:"INSERT",rowCount:1})};
+  const opts={...runStep(f).options,pool,readKey:"fixture-read",deleteKey:"fixture-write"};
+  await assert.rejects(retireOne({...opts,deleteKey:opts.readKey}),/preflight/);
+  const result=await retireOne(opts);
+  assert.equal(result.action.state,"delete-requested-unconfirmed");
+  assert.equal(result.finalProof,false);
+  assert.deepEqual(writes,[["https://api.render.com/v1/services/"+services[0].id,"DELETE","error","Bearer fixture-write"]]);
 });

@@ -45,3 +45,25 @@ For a future outside retirement step, use a separate freshly signed observer gat
 - Separate observer rechecks actual workspace/project/environment inventory, earlier observed service/disk absence (two scoped full list/detail reads), registry image/digests and storage, provider registry credential deletion and upstream credential withdrawal, key and CA material removal, controller API key revocation, no recoverable or access-retaining resources, provider billing and residual spend. Render raw API cannot attest final physical erasure or invoice; retain originals outside. Keep workspace/project/environment as baseline with no resources. No auto-delete of registry or unrelated assets. If registry scope or source image ownership is ambiguous, stop and report. The external executor's own credential must be revoked from an outside admin **after** final readback. Its own disposable infrastructure also needs separate cleanup if any; do not shift circular dependency to another service.
 - If provider 429/5xx, use bounded read-only retries, honor Retry-After; no automatic repeated DELETE after ambiguous response. Missing heartbeat or unconfirmed deletion requires outside operator notification with exact signed resource IDs and time, no credential or application personal data. If 24h elapses, record breach even if eventual cleanup succeeds; resume safe reconciliation, never falsely report PASS. A dashboard status or two unauthenticated 404s do not count without prior exact authenticated sighting and scoped inventory. On outage preserve ledger/archive before any control teardown and keep independent receipt; ensure owner understands potential ongoing charge. No upgrade or extra budget without approval.
 - Current verified state: existing empty synthetic workspace/project/environment read-only; adapter test mock 6/6 PASS. No actual scheduler, key, DELETE, registry credential, disk or control resources. V17 P0 remains BLOCKED until outside scheduler/credential/right/cost evidence. Owner's later payment/identity step is only after this preparation and approved decision, no card or purchase now.
+
+## V20 update — NOT ARMED
+
+`outer-executor.mjs` now implements the separate service/disk DELETE transport.
+The read-only inspector is unchanged. No schedule, live secrets, registry
+deletion or production entry point is installed. Do not supply live credentials
+until the external scheduler, independent observer, spending bounds, registry
+revocation and deletion receipts have been verified. The gate signer must
+validate independent sightings. Repeated reads here are from one executor.
+
+Install outer-claims.sql once in a dedicated independent PG17 database with
+synchronous durability. Use a separate owner, an INSERT-only writer with
+schema USAGE, and independent readback. Pass a dedicated node-postgres Pool
+with TLS verification and autocommit. Never reuse the product or control DB.
+A target ID remains consumed across re-signing. Lost acknowledgements require
+read-only reconciliation. A 204 is provisional. A missing detail and empty
+list still require independent access denial and billing proof. No automatic
+registry deletion is authorized by this manifest.
+
+Reproduce offline from apps/b2c with node --test tests/outer-retirement.test.mjs.
+Use npm run test:db only in disposable loopback CI. The PG fixture uses the
+disposable DB owner and tests concurrency, not production role separation.

@@ -53,7 +53,7 @@ function validReservation(obj,started,deadline) {
 }
 function serviceTarget(s,suffix,started,deadline) {
   if(!exact(s,["role","id","name","reservedAt","createdAt","imagePath","registryCredentialId"]) ||
-      !roles.includes(s.role)||!ids[s.role].test(s.id)||s.name!==prefixes[s.role]+suffix||
+      typeof s.id!=="string"||!roles.includes(s.role)||!ids[s.role].test(s.id)||s.name!==prefixes[s.role]+suffix||
       typeof s.imagePath!=="string"||!/^[-a-z0-9.]+\/[a-z0-9._/-]+@sha256:[a-f0-9]{64}$/.test(s.imagePath)||
       typeof s.registryCredentialId!=="string"||!/^[-a-zA-Z0-9]{8,80}$/.test(s.registryCredentialId))
     invalid("outer_service_manifest_invalid");
@@ -79,7 +79,7 @@ export function verifyManifest(envelope,trust) {
   if(m.disk!==null) {
     const d=m.disk;
     if(!db||!exact(d,["role","id","name","serviceId","mountPath","sizeGB","reservedAt","createdAt"])||
-        d.role!=="disk"||!ids.disk.test(d.id)||d.name!=="control-ledger"||d.serviceId!==db.id||
+        d.role!=="disk"||typeof d.id!=="string"||!ids.disk.test(d.id)||d.name!=="control-ledger"||d.serviceId!==db.id||
         d.mountPath!=="/var/lib/postgresql/data"||d.sizeGB!==1) invalid("outer_disk_manifest_invalid");
     validReservation(d,start,deadline);
     if(time(d.createdAt)<time(db.createdAt)) invalid("outer_disk_manifest_invalid");
@@ -114,7 +114,7 @@ function verifyGate(envelope,scope,now) {
       !exact(g.evidence,evidenceFields)||evidenceFields.some(k=>!sha.test(g.evidence[k])))
     invalid("outer_gate_invalid");
   const seen=time(g.observedAt),expires=time(g.expiresAt);
-  if(seen<time(scope.manifest.startedAt)||seen>now||expires<=now||expires-seen>FRESH)
+  if(!Number.isSafeInteger(now)||targetList(scope.manifest).some(t=>seen<time(t.createdAt))||seen<time(scope.manifest.startedAt)||seen>now||expires<=now||expires-seen>FRESH)
     invalid("outer_gate_stale");
   return {gate:g,gateHash:hash(g)};
 }
@@ -134,7 +134,7 @@ export function outerReadAdapter(scope,key,request=fetch) {
   async function call(path,absence=false) {
     const res=await request(url+path,{method:"GET",redirect:"error",headers:{authorization:"Bearer "+key,accept:"application/json"},
       signal:AbortSignal.timeout(7000)});
-    if(absence&&res.status===404) return null;
+    if(absence&&(res.status===404||res.status===410)) return null;
     if(res.status!==200) invalid("outer_provider_read_unconfirmed");
     return res.json();
   }
@@ -228,18 +228,29 @@ export async function inspectOuter(scope,provider,requireSuspension=false) {
 // A controller, public CI job, or local file cannot satisfy those contracts.
 export async function outerRetirementStep({manifestEnvelope,gateEnvelope,trust,provider,guard,deleteExact,executorId,clock=Date.now,wait=sleep}) {
   const scope=verifyManifest(manifestEnvelope,trust);
-  const checked=verifyGate(gateEnvelope,scope,clock());
+  let previous=0;
+  const currentTime=()=>{
+    const value=clock();
+    if(!Number.isSafeInteger(value)||value<previous) invalid("outer_clock_invalid");
+    previous=value;
+    return value;
+  };
+  const checked=verifyGate(gateEnvelope,scope,currentTime());
+  function recheck(){
+    if(verifyGate(gateEnvelope,scope,currentTime()).gateHash!==checked.gateHash) invalid("outer_gate_changed");
+  }
   if(executorId!==checked.gate.executorId||typeof guard?.claim!=="function"||
       typeof guard?.markAbsent!=="function"||typeof deleteExact!=="function") invalid("outer_executor_unarmed");
   const first=await inspectOuter(scope,provider,true);
   await wait(1500);
   const second=await inspectOuter(scope,provider,true);
   if(hash(first)!==hash(second)) invalid("outer_inventory_changed");
-  const still=verifyGate(gateEnvelope,scope,clock());
+  const still=verifyGate(gateEnvelope,scope,currentTime());
   if(still.gateHash!==checked.gateHash) invalid("outer_gate_changed");
-  const result={manifestHash:scope.manifestHash,breached:clock()>=time(scope.manifest.deadline),
+  const result={manifestHash:scope.manifestHash,breached:currentTime()>=time(scope.manifest.deadline),
     registry:second.registry,verifiedAbsent:[],action:null,finalProof:false};
   for(const t of targetList(scope.manifest)) {
+    recheck();
     if(second.targets.find(x=>x.id===t.id)?.state==="missing-unconfirmed") {
       // A signed outside sighting plus two complete list/detail observations
       // are needed. This marks only service/disk absence, never all-in PASS.
@@ -247,13 +258,13 @@ export async function outerRetirementStep({manifestEnvelope,gateEnvelope,trust,p
         invalid("outer_external_absence_not_persisted");
       result.verifiedAbsent.push(t.id);continue;
     }
-    const action={method:"DELETE",path:(t.role==="disk"?"disks/":"services/")+t.id,
-      manifestHash:scope.manifestHash,gateHash:still.gateHash,role:t.role,id:t.id};
+    const action=Object.freeze({method:"DELETE",path:(t.role==="disk"?"disks/":"services/")+t.id,
+      manifestHash:scope.manifestHash,gateHash:still.gateHash,role:t.role,id:t.id});
     // Durable CAS reserves exactly this deletion before any external write.
     // An uncertain acknowledgement or loss burns the attempt; no blind retry.
     if(await guard.claim(action)!==true) return {...result,action:{role:t.role,id:t.id,state:"already-reserved-no-retry"}};
     const final=await inspectOuter(scope,provider,true);
-    verifyGate(gateEnvelope,scope,clock());
+    recheck();
     if(hash(final)!==hash(second)) invalid("outer_inventory_changed_after_claim");
     let state="delete-unconfirmed";
     try { await deleteExact(action);state="delete-requested-unconfirmed"; } catch { /* reconcile later */ }
