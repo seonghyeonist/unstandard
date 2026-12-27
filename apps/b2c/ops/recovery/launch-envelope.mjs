@@ -13,7 +13,7 @@ function utcStamp(value) {
   const time=Date.parse(value);
   return Number.isFinite(time) && new Date(time).toISOString().slice(0,19)===m[1] ? time : NaN;
 }
-const inCreation=(value,start)=>{
+export const inCreation=(value,start)=>{
   const time=utcStamp(value);
   return time>=start && time<start+300000;
 };

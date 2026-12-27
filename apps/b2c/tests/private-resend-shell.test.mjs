@@ -23,10 +23,12 @@ if [[ \${SIMULATE_FAIL:-} == 1 ]]; then exit 82; fi
 receipt_id='33333333-3333-4333-8333-333333333333'
 if [[ \${SIMULATE_BAD_RECEIPT:-} == 1 ]]; then receipt_id="$B2C_TEST_RESEND_KEY"; fi
 accepted='{"revision":"'$GITHUB_SHA'","resendAccepted":1,"providerReceiptId":"'$receipt_id'"}'
+if [[ \${SIMULATE_FOREIGN_ACCEPTED:-} == 1 ]]; then printf '%s\\n' "\${accepted/$GITHUB_SHA/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab}"; fi
 printf '%s\\n' "$accepted"
 if [[ \${SIMULATE_FAIL_AFTER_ACCEPT:-} == 1 ]]; then exit 85; fi
 if [[ \${SIMULATE_DUPLICATE_ACCEPTED:-} == 1 ]]; then printf '%s\\n' "$accepted"; fi
 waiting='{"revision":"'$GITHUB_SHA'","resendAccepted":1,"providerReceiptId":"'$receipt_id'","waitingForPrivateInboxReceipt":true}'
+if [[ \${SIMULATE_FOREIGN_WAITING:-} == 1 ]]; then printf '%s\\n' "\${waiting/$GITHUB_SHA/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab}"; fi
 printf '%s\\n' "$waiting"
 if [[ \${SIMULATE_DUPLICATE_WAITING:-} == 1 ]]; then printf '%s\\n' "$waiting"; fi
 IFS= read -r receipt || exit 83
@@ -38,6 +40,7 @@ if [[ \${SIMULATE_MISMATCHED_RECEIPT:-} == 1 ]]; then receipt_id='44444444-4444-
 verified='{"revision":"'$GITHUB_SHA'","transport":"resend","resendAccepted":1,"providerReceiptId":"'$receipt_id'","privateReceiptClaimVerified":true,"simultaneousClaims":[200,404],"replay":404,"sameCard":true,"expiredAfter15m":404,"expiry":"same-fixture-clock-advanced-local-capture"}'
 printf '%s\\n' "$verified"
 if [[ \${SIMULATE_DUPLICATE_VERIFIED:-} == 1 ]]; then printf '%s\\n' "$verified"; fi
+if [[ \${SIMULATE_FOREIGN_CLOSED:-} == 1 ]]; then printf '%s\\n' "\${closed/$GITHUB_SHA/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab}"; fi
 printf '%s\\n' "$closed"
 if [[ \${SIMULATE_DUPLICATE_CLOSED:-} == 1 ]]; then printf '%s\\n' "$closed"; fi
 :
@@ -158,4 +161,14 @@ test("known provider acceptance survives later worker failure without requesting
   assert.ok(r.output.includes("Resend accepted receipt ID: " + fakeResendReceipt));
   assert.ok(!r.output.includes("Actual receipt and same-card recovery verified"));
   assert.ok(!r.output.includes(fakeKey) && !r.output.includes(fakeReceipt));
+});
+
+test("foreign revision markers invalidate an otherwise complete proof", {skip: process.platform !== "linux"}, async () => {
+  for (const flag of ["SIMULATE_FOREIGN_ACCEPTED", "SIMULATE_FOREIGN_WAITING", "SIMULATE_FOREIGN_CLOSED"]) {
+    const result = await terminal({[flag]: "1"});
+    assert.equal(result.code, 1, flag);
+    assert.ok(!result.output.includes("Actual receipt and same-card recovery verified"));
+    assert.ok(!result.output.includes(fakeKey) && !result.output.includes(fakeReceipt));
+    if (flag !== "SIMULATE_FOREIGN_CLOSED") assert.ok(!result.receiptSent);
+  }
 });

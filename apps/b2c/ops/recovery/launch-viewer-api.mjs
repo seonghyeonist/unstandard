@@ -4,6 +4,7 @@
 // A read-only function is NOT a read-only provider credential. In particular,
 // observer evidence must originate in a separately attested trust boundary.
 import {assertLaunchViewerPrecreate} from "./launch-viewer.mjs";
+import {inCreation} from "./launch-envelope.mjs";
 const base="https://console.neon.tech/api/v2";
 const limit="10";
 const uuid=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -18,7 +19,7 @@ function validate(r){
     ![r.actorUserId,r.actorMemberId,r.observerUserId].every(x=>check(x,uuid))||
     new Set([r.actorUserId,r.actorMemberId,r.observerUserId]).size!==3)fail();
 }
-function getReader(kind, fetcher){
+function getReader(kind, fetcher, endpointPath){
   const actor=kind==="actor";
   const secret=actor?"UNSTANDARD_NEON_LAUNCH_VIEWER_API_KEY":"UNSTANDARD_NEON_LAUNCH_OBSERVER_TOKEN";
   const other=actor?"UNSTANDARD_NEON_LAUNCH_OBSERVER_TOKEN":"UNSTANDARD_NEON_LAUNCH_VIEWER_API_KEY";
@@ -26,7 +27,7 @@ function getReader(kind, fetcher){
   const token=process.env[secret];
   if(process.env[other]!==undefined||!token||!check(token,/^[!-~]{16,8192}$/))fail();
   return async (path,params)=>{
-    if(!(/^\/(?:auth|users\/me|projects|projects\/[a-z0-9-]{1,60}\/members)$/.test(path)))fail();
+    if(!(actor&&endpointPath&&path===endpointPath)&&!(/^\/(?:auth|users\/me|projects|projects\/[a-z0-9-]{1,60}\/members)$/.test(path)))fail();
     const url=new URL(base+path);
     for(const [k,v] of Object.entries(params??{}))url.searchParams.set(k,v);
     try{
@@ -115,7 +116,9 @@ async function inventory(get,r){
 // Private Viewer runner only. A pass is an authenticated metadata observation, not a creation authorization.
 export async function readLaunchViewerActor(reservation,fetcher=globalThis.fetch){
   validate(reservation);
-  const r=structuredClone(reservation);const get=getReader("actor",fetcher);
+  return actorInventory(structuredClone(reservation),getReader("actor",fetcher));
+}
+async function actorInventory(r,get){
   const who=await identity(get,r.actorUserId,["api_key_user"]);
   const view=await inventory(get,r);
   if(!view.active.every(p=>p.effective_project_permission==="VIEWER"))fail();
@@ -143,4 +146,30 @@ export async function verifyLaunchViewerWithObserver(reservation,observer,fetche
   if(o?.readOnly!==true)fail();
   const actor=await readLaunchViewerActor(r,fetcher);
   return assertLaunchViewerPrecreate(r,actor,o);
+}
+
+// The pin describes an existing endpoint's historical creation window.
+// It never supplies a new Launch reservation or authorizes a restore.
+export async function verifyLaunchViewerCompute(reservation,observer,pin,fetcher=globalThis.fetch){
+  try{
+    const r=structuredClone(reservation),o=structuredClone(observer);
+    validate(r);
+    const {projectId,branchId,endpointId,start}=structuredClone(pin);
+    if(!r.protectedIds.includes(projectId)||!check(branchId,/^br-[a-z0-9-]{1,60}$/)||
+      !check(endpointId,/^ep-[a-z0-9-]{1,60}$/)||!Number.isSafeInteger(start)||start<=0||
+      start>Date.now()||o?.readOnly!==true)fail();
+    const path="/projects/"+projectId+"/endpoints";
+    const get=getReader("actor",fetcher,path);
+    assertLaunchViewerPrecreate(r,await actorInventory(r,get),o);
+    // The endpoint list has no documented cursor. Reject envelope drift.
+    const page=await get(path);
+    if(Object.keys(page).length!==1||!Array.isArray(page.endpoints)||page.endpoints.length!==1)fail();
+    const e=page.endpoints[0],g=e?.group,c=g?.computes;
+    if(e?.project_id!==projectId||e.id!==endpointId||e.branch_id!==branchId||
+      e.type!=="read_write"||!inCreation(e.created_at,start)||
+      g?.size?.min!==1||g.size.max!==1||g.allow_readable_secondaries!==false||
+      !Array.isArray(c)||c.length!==1||c[0]?.role!=="read_write"||
+      !inCreation(c[0].created_at,start))fail();
+    return Object.freeze({mode:"viewer_compute_metadata_only"});
+  }catch{fail();}
 }

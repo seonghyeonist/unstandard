@@ -123,6 +123,12 @@ while :; do
   elif [[ $line == "$closed" ]]; then
     [[ $receipt_verified == 1 && $loopback_closed == 0 ]] || fail "private_mail_receipt_order_invalid"
     loopback_closed=1
+  elif [[ $line == *'"resendAccepted"'* || $line == *'"providerReceiptId"'* ||
+          $line == *'"waitingForPrivateInboxReceipt"'* || $line == *'"privateReceiptClaimVerified"'* ||
+          $line == *'"privateLoopbackClosed"'* || $line == *'"providerTeardownRequired"'* ]]; then
+    # Unrelated diagnostics are suppressed. A foreign or malformed proof cannot
+    # be ignored and then repaired by a second sequence for the expected run.
+    fail "private_mail_unexpected_marker_do_not_retry"
   fi
 done
 status=0

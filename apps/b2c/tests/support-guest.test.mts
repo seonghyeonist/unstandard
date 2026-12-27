@@ -13,3 +13,13 @@ test("guest privacy inquiries do not require the buyer's checkout mailbox in eit
     assert.doesNotMatch(renderHelp(ko), /mailto:/);
   }
 });
+
+test("help distinguishes full revocation from partial review and requires verification", () => {
+  for (const ko of [true, false]) {
+    const page = renderHelp(ko, "support@example.invalid");
+    assert.match(page, ko ? /전액 환불/ : /full refund/);
+    assert.match(page, ko ? /부분 환불은 별도 검토/ : /Partial refunds receive separate review/);
+    assert.match(page, ko ? /별도 본인 확인/ : /separate identity verification/);
+    assert.match(page, ko ? /삭제 시점과 환불 기한/ : /deletion and refund deadlines/);
+  }
+});

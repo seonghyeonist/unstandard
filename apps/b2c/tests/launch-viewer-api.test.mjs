@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {readLaunchViewerActor,readLaunchObserverMetadata,verifyLaunchViewerWithObserver} from "../ops/recovery/launch-viewer-api.mjs";
+import {verifyLaunchViewerCompute,readLaunchViewerActor,readLaunchObserverMetadata,verifyLaunchViewerWithObserver} from "../ops/recovery/launch-viewer-api.mjs";
 const actorKey="UNSTANDARD_NEON_LAUNCH_VIEWER_API_KEY",observerKey="UNSTANDARD_NEON_LAUNCH_OBSERVER_TOKEN";
 const actorId="11111111-1111-1111-1111-111111111111",memberId="22222222-2222-2222-2222-222222222222",
   observerId="33333333-3333-3333-3333-333333333333",observerMember="44444444-4444-4444-4444-444444444444";
@@ -43,6 +43,11 @@ function fake(kind,edit){
       const admin={user_id:observerId,member_id:observerMember,org_role:"admin",project_role:"admin",
         grant_source:"org_role_default",org_default_project_permission:"ADMIN",effective_project_permission:"ADMIN",email:sentinel};
       body=cursor===null?{project_members:[viewer],pagination:{next:"m1"}}:{project_members:[admin]};
+    }else if(path==="/projects/existing-2/endpoints"){
+      assert.equal(url.search,"");
+      body={endpoints:[{id:"ep-test",branch_id:"br-test",project_id:"existing-2",type:"read_write",
+        host:sentinel,created_at:"2020-12-24T00:00:01Z",group:{size:{min:1,max:1},
+          allow_readable_secondaries:false,computes:[{role:"read_write",created_at:"2020-12-24T00:00:02.123456Z"}]}}]};
     }else throw Error("unexpected endpoint");
     let envelope={status:200,redirected:false,headers:{get:()=>"application/json"},json:async()=>body};
     if(edit)envelope=edit(path,q,body,envelope)??envelope;
@@ -101,4 +106,43 @@ test("unsafe path input rejected before calling provider",async()=>{
     await assert.rejects(()=>readLaunchViewerActor({...reservation,protectedIds:["../auth",...reservation.protectedIds.slice(1)]},fetcher),/neon_metadata_unconfirmed/);
     assert.equal(seen.length,0);
   });
+});
+
+const pin={projectId:"existing-2",branchId:"br-test",endpointId:"ep-test",start:Date.parse("2020-12-24T00:00:00Z")};
+async function observed(){
+  return {...await withKey(observerKey,()=>readLaunchObserverMetadata(reservation,fake("observer").fetcher)),readOnly:true};
+}
+test("Viewer compute: exact protected selection, one GET, no raw metadata",async()=>{
+  const o=await observed(),a=fake("actor");
+  const result=await withKey(actorKey,()=>verifyLaunchViewerCompute(reservation,o,pin,a.fetcher));
+  assert.deepEqual(result,{mode:"viewer_compute_metadata_only"});
+  assert.deepEqual(a.seen.filter(x=>x.endsWith("/endpoints")),["/projects/existing-2/endpoints"]);
+});
+test("Viewer compute: no endpoint access with untrusted selection, identity or membership",async()=>{
+  const o=await observed();
+  for(const [obs,target,edit] of [[o,{...pin,projectId:"other"}],[o,{...pin,start:"0"}],
+    [{...o,readOnly:false},pin],[o,pin,defects["wrong identity"]],[o,pin,defects["elevated Viewer"]],
+    [{...o,memberships:[]},pin]]){
+    const a=fake("actor",edit);
+    await withKey(actorKey,()=>assert.rejects(()=>verifyLaunchViewerCompute(reservation,obs,target,a.fetcher),/neon_metadata_unconfirmed/));
+    assert(!a.seen.some(x=>x.endsWith("/endpoints")));
+  }
+});
+test("Viewer compute: reject ambiguous lists, stale or absent nested times, replicas and transport failures",async()=>{
+  const o=await observed();
+  for(const change of [
+    b=>{b.pagination={next:sentinel};},b=>{b.endpoints=[];},b=>{b.endpoints.push(b.endpoints[0]);},
+    (b,e)=>{e.project_id="existing-1";},(b,e)=>{e.id="ep-other";},(b,e)=>{e.branch_id="br-other";},
+    (b,e)=>{e.type="read_only";},(b,e)=>{delete e.group;},(b,e)=>{e.created_at=pin.start;},
+    (b,e,g)=>{g.size.min="1";},(b,e,g)=>{g.size.max=2;},(b,e,g)=>{g.allow_readable_secondaries=true;},
+    (b,e,g)=>{g.computes.push(g.computes[0]);},(b,e,g)=>{g.computes[0].role="read_only";},
+    ...[undefined,0,"2020-12-23T23:59:59Z","2020-12-24T00:05:00Z","2020-12-24T01:00:02+01:00"].map(t=>(b,e,g)=>{g.computes[0].created_at=t;}),
+    (b,e,g,r)=>{r.status=429;},(b,e,g,r)=>{r.redirected=true;},(b,e,g,r)=>{r.headers.get=()=>"text/html";},
+    (b,e,g,r)=>{r.json=async()=>{throw Error(sentinel);};}
+  ]){
+    const a=fake("actor",(path,q,b,r)=>{if(path.endsWith("/endpoints"))change(b,b.endpoints[0],b.endpoints[0].group,r);});
+    await withKey(actorKey,()=>assert.rejects(()=>verifyLaunchViewerCompute(reservation,o,pin,a.fetcher),
+      err=>err.message==="neon_metadata_unconfirmed"&&err.cause===undefined));
+    assert.equal(a.seen.length,7);
+  }
 });

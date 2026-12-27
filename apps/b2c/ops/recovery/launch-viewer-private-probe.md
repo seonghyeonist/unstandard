@@ -8,7 +8,7 @@ Prepare a private reservation JSON outside the checkout from the verified organi
 ```
 Use actual IDs, not names; user ID and member ID are different. Keep the file outside Git and restrict to the private runner (mode 0600). The operator prepares it, not the owner.
 
-One owner action: sign in as the existing Viewer account and use **Account settings > API keys** to make a dedicated personal key if one is not already available. Enter that key into the secure private no-echo prompt below, not into chat, GitHub, a shell command, public CI or a shared Admin environment. Do not issue an organization or project API key, change permissions, or invite another account. Personal keys are valid until revoked; revoke a temporary probe key when no longer needed through the same account settings. Source: https://neon.com/docs/manage/api-keys
+V25 does not request a login, invitation or new key. The earlier Viewer key was revoked. Without an already approved independent Viewer credential, stop with BLOCKED. The following historical inventory-only procedure cannot establish compute visibility.
 
 Use only a trusted, isolated cloud runner with an owner-accessible private terminal; no other processes/users, command tracing, secret capture, browser screenshots or session recording. If no suitable private interactive terminal exists, stop and use an approved private secret injector instead. Never ask the owner to reveal the key to the assistant. From a pinned checkout's repository root, type this Bash block. Only the private reservation's file path is passed in argv; the key is read without echo and exported only to the short-lived process. No token is written to disk or output.
 
@@ -41,3 +41,9 @@ NODE
 ```
 
 Never paste raw responses, error stacks, provider identities, keys or environment output into chat. Record only the redacted status, run time, pinned commit and trusted private evidence reference. A BLOCKED result is not evidence that an identity or project is absent; stop rather than switch to the Admin credential or bypass checks. The key is needed only in an independently controlled runtime; revoking it is separate from later retirement evidence. Never reuse the probe result as a signed arm receipt.
+
+## V25 compute visibility (separate, currently unmeasured)
+
+In a private Viewer process only, call verifyLaunchViewerCompute(reservation, observer, pin) with the independently attested observer packet. Pin exactly one existing protected projectId, branchId, endpointId and the historical five-minute creation window start (UTC epoch milliseconds from independent records) before the request. Missing records block the test. Never derive the window from the response. Preserve only the returned mode or the generic failure. No credentials, IDs, timestamps or raw objects go to logs.
+
+After identity, paginated inventory and membership checks, the same Viewer reader may GET only the pinned [endpoint list](https://neon.com/docs/reference/api/endpoints/list-project-endpoints). Require one endpoint, one writable compute, size 1, no readable secondary, and both UTC creation times in the window. Any pagination or extra envelope fields stop the probe. The public schema does not guarantee nested group metadata. An Admin result or a project creation example cannot supply this evidence. A pass does not authorize DB access, creation, PITR or spend. The separate Launch envelope still enforces capacity and same-UTC-month limits.

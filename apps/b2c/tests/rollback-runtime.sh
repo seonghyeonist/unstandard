@@ -9,6 +9,7 @@ previous=$1
 bash ops/verify-rollback-revisions.sh "$GITHUB_SHA" "$previous"
 root=$(mktemp -d)
 prefix=b2c-pair-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT
+label="unstandard.rollback=$prefix"
 network=
 database=
 app=
@@ -29,6 +30,16 @@ cleanup() {
       docker image rm "$id" >/dev/null || status=1
     fi
   done
+  if [[ -f "$root/volumes.start" ]]; then
+    docker ps -aq --filter "label=$label" >"$root/containers.left" || status=1
+    docker network ls -q --filter "label=$label" >"$root/networks.left" || status=1
+    docker volume ls -q | LC_ALL=C sort >"$root/volumes.end" || status=1
+    LC_ALL=C comm -13 "$root/volumes.start" "$root/volumes.end" >"$root/volumes.left" || status=1
+    for id in containers networks volumes; do
+      [[ ! -s "$root/$id.left" ]] || status=1
+    done
+    if [[ $status == 0 ]]; then echo "rollback remaining containers=0 networks=0 new_volumes=0"; fi
+  fi
   rm -rf -- "$root" || status=1
   echo "rollback CI cleanup finished, status=$status"
   exit "$status"
@@ -69,15 +80,17 @@ else
   bash ops/rollback-image-pair.sh verify-load "${args[@]}" "$digest"
 fi
 
-network=$(docker network create --internal "$prefix")
-database=$(docker run --pull=never -d --network "$network" --tmpfs /var/lib/postgresql/data \
+# Observe the isolated runner without removing any unrelated volumes.
+docker volume ls -q | LC_ALL=C sort >"$root/volumes.start"
+network=$(docker network create --internal --label "$label" "$prefix")
+database=$(docker run --pull=never -d --label "$label" --network "$network" --tmpfs /var/lib/postgresql/data \
   -e POSTGRES_USER=b2c_runner -e POSTGRES_PASSWORD=local-fixture-only -e POSTGRES_DB=unstandard_b2c postgres:17)
 for i in {1..40}; do
   if docker exec "$database" pg_isready -q -h 127.0.0.1 -U b2c_runner -d unstandard_b2c; then break; fi
   sleep 1
 done
 docker exec "$database" pg_isready -q -h 127.0.0.1 -U b2c_runner -d unstandard_b2c
-shared=(--pull=never --network "container:$database" -e B2C_DATABASE_URL=postgresql://b2c_runner:local-fixture-only@127.0.0.1/unstandard_b2c)
+shared=(--pull=never --label "$label" --network "container:$database" -e B2C_DATABASE_URL=postgresql://b2c_runner:local-fixture-only@127.0.0.1/unstandard_b2c)
 docker run --rm "${shared[@]}" -e B2C_MIGRATE_CONFIRM=local-b2c \
   -v "$root/$GITHUB_SHA/scripts/migrate.mts:/app/scripts/migrate.mts:ro" "$candidate" node scripts/migrate.mts
 access=$(openssl rand -hex 32)
