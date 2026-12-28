@@ -1,3 +1,5 @@
+import {proofDigest} from "./payments.mts";
+import type {AgeAdmission} from "./age-admission.mts";
 import { createServer } from "node:http";
 import type { HttpRequest, HttpResponse } from "./request.mts";
 import { readFile } from "node:fs/promises";
@@ -62,6 +64,7 @@ async function readUpdate(req: HttpRequest) {
 }
 
 type AppOptions = {
+  age?: AgeAdmission;
   reviewKey?: string;
   live?: boolean;
   checkoutPaused?: boolean;
@@ -75,6 +78,10 @@ type AppOptions = {
 };
 
 export function createAppHandler(repository: Repository, origin: string, options: AppOptions = {}) {
+  const age = options.age;
+  if (age && (options.live !== false || options.reviewKey !== undefined || !options.payment)) {
+    throw Error("isolated_age_gate_required");
+  }
   const reviewKey = options.reviewKey;
   if (reviewKey !== undefined && (!/^[a-f0-9]{64}$/i.test(reviewKey) ||
       options.live !== false || options.checkoutPaused !== true || !options.payment)) {
@@ -108,6 +115,11 @@ export function createAppHandler(repository: Repository, origin: string, options
       if (options.live === true && ["/", "/api/b2c/landing", "/index.html"].includes(path)) {
         return json(res, 403, {error: "enrollment_closed"});
       }
+      if (age && path === "/api/b2c/webhooks/didit") {
+        if (await options.writeAdmission?.()) return json(res, 503, {received:false});
+        const status = await age.receive(req);
+        return json(res, status, {received:status===200});
+      }
       const page = path === "/api/b2c/checkout" ? "/checkout" : path === "/api/b2c/recover" ? "/recover" : path;
       if (servePersonalCard(req, res, path) || serveInvite(req, res, path) || servePair(req, res, path)) return;
       if (options.payment && serveCheckout(req, res, page, options.live, options.live === true || options.checkoutPaused)) return;
@@ -120,7 +132,7 @@ export function createAppHandler(repository: Repository, origin: string, options
         res.end(req.method === "HEAD" ? undefined : render(ko, process.env.B2C_SUPPORT_EMAIL));
         return;
       }
-      if (options.payment && await options.payment(req, res, path)) return;
+      if (options.payment && await options.payment(req, res, path, age)) return;
       if ((path === "/" || path === "/api/b2c/landing") && (req.method === "GET" || req.method === "HEAD")) {
         const query = new URLSearchParams(req.url?.split("?", 2)[1]);
         const locale = query.get("lang") === "ko" ? "ko" : "en";
@@ -178,7 +190,7 @@ export function createAppHandler(repository: Repository, origin: string, options
             (locale !== "en" && locale !== "ko") || !isTimeZone(timeZone)) {
           return json(res, 422, {error: "invalid_input"});
         }
-        const claimed = await repository.claimInvite(token, locale, timeZone);
+        const claimed = await repository.claimInvite(token, locale, timeZone, age, proofDigest(req.headers.cookie));
         if (!claimed) return json(res, 404, {error: "invite_unavailable"});
         await options.recordFunnel?.("invite_claim", claimed.roomId);
         res.setHeader("Set-Cookie", claimed.cookie);

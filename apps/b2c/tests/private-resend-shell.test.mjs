@@ -66,7 +66,7 @@ async function terminal(overrides = {}) {
       B2C_PAYMENT_MODE: "sandbox", B2C_TEST_MAIL_FROM: "rehearsal@unstandard.app",
       B2C_PRIVATE_RESEND_KEY_SCOPE: "verified-domain-sending-access",
       B2C_PRIVATE_RESEND_DOMAIN_ID: "22222222-2222-4222-8222-222222222222",
-      B2C_TEST_INBOX: "approved@example.test", GITHUB_SHA: "a".repeat(40),
+      B2C_TEST_INBOX: "approved.synthetic+test@gmail.com", GITHUB_SHA: "a".repeat(40),
       B2C_PRIVATE_MAIL_RUN_ID: run, B2C_ORIGIN: origin, RENDER_EXTERNAL_URL: origin,
       RENDER_EXTERNAL_HOSTNAME: new URL(origin).hostname,
       ...overrides,
@@ -170,5 +170,13 @@ test("foreign revision markers invalidate an otherwise complete proof", {skip: p
     assert.ok(!result.output.includes("Actual receipt and same-card recovery verified"));
     assert.ok(!result.output.includes(fakeKey) && !result.output.includes(fakeReceipt));
     if (flag !== "SIMULATE_FOREIGN_CLOSED") assert.ok(!result.receiptSent);
+  }
+});
+
+test("private shell refuses non-Gmail or malformed recipient before requesting a key", {skip: process.platform !== "linux"}, async()=>{
+  for(const inbox of ["approved@example.test","a..b@gmail.com","x".repeat(246)+"@gmail.com"]){
+    const result=await terminal({B2C_TEST_INBOX:inbox});
+    assert.equal(result.code,1);
+    assert.ok(!result.keySent && !result.receiptSent);
   }
 });

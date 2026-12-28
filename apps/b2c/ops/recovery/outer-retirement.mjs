@@ -136,7 +136,10 @@ export function outerReadAdapter(scope,key,request=fetch) {
       signal:AbortSignal.timeout(7000)});
     if(absence&&(res.status===404||res.status===410)) return null;
     if(res.status!==200) invalid("outer_provider_read_unconfirmed");
-    return res.json();
+    const data=await res.json();
+    // Only the explicit 404/410 branch may produce the absence sentinel.
+    if(absence&&!plain(data)) invalid("outer_provider_read_unconfirmed");
+    return data;
   }
   const lists=async(path,field,p=params)=>getListRows(await call(path+"?"+p),field);
   return {
@@ -247,8 +250,12 @@ export async function outerRetirementStep({manifestEnvelope,gateEnvelope,trust,p
   if(hash(first)!==hash(second)) invalid("outer_inventory_changed");
   const still=verifyGate(gateEnvelope,scope,currentTime());
   if(still.gateHash!==checked.gateHash) invalid("outer_gate_changed");
-  const result={manifestHash:scope.manifestHash,breached:currentTime()>=time(scope.manifest.deadline),
-    registry:second.registry,verifiedAbsent:[],action:null,finalProof:false};
+  const deadline=time(scope.manifest.deadline);
+  const result={manifestHash:scope.manifestHash,
+    registry:second.registry,verifiedAbsent:[],finalProof:false};
+  // A remote write or its acknowledgement can cross the deadline after
+  // inventory. Report late reconciliation even if a claim was already spent.
+  const finish=action=>({...result,action,breached:currentTime()>=deadline});
   for(const t of targetList(scope.manifest)) {
     recheck();
     if(second.targets.find(x=>x.id===t.id)?.state==="missing-unconfirmed") {
@@ -262,13 +269,13 @@ export async function outerRetirementStep({manifestEnvelope,gateEnvelope,trust,p
       manifestHash:scope.manifestHash,gateHash:still.gateHash,role:t.role,id:t.id});
     // Durable CAS reserves exactly this deletion before any external write.
     // An uncertain acknowledgement or loss burns the attempt; no blind retry.
-    if(await guard.claim(action)!==true) return {...result,action:{role:t.role,id:t.id,state:"already-reserved-no-retry"}};
+    if(await guard.claim(action)!==true) return finish({role:t.role,id:t.id,state:"already-reserved-no-retry"});
     const final=await inspectOuter(scope,provider,true);
     recheck();
     if(hash(final)!==hash(second)) invalid("outer_inventory_changed_after_claim");
     let state="delete-unconfirmed";
     try { await deleteExact(action);state="delete-requested-unconfirmed"; } catch { /* reconcile later */ }
-    return {...result,action:{role:t.role,id:t.id,state}};
+    return finish({role:t.role,id:t.id,state});
   }
-  return result; // All scoped service/disk list/detail absent, unrelated provider proof still outstanding.
+  return finish(null); // All scoped service/disk list/detail absent, unrelated provider proof still outstanding.
 }

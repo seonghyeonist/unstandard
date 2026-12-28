@@ -1,3 +1,4 @@
+import type {AgeAdmission} from "./age-admission.mts";
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { and, eq, gt, isNull, sql } from "drizzle-orm";
 import type { Database, Transaction } from "../db/client.mts";
@@ -83,7 +84,7 @@ export function createPayments(db: Database, provider: PaymentProvider, key: str
     return payment.id;
   }
 
-  async function createOrder(requestKey: string, owner: string, locale: Locale) {
+  async function createOrder(requestKey: string, owner: string, locale: Locale, age?: AgeAdmission) {
     if (provider.checkoutEnabled === false) throw new PaymentError(503, "checkout_paused");
     const { order, shouldCreate } = await db.transaction(async (tx) => {
       const now = clock();
@@ -92,6 +93,11 @@ export function createPayments(db: Database, provider: PaymentProvider, key: str
         paymentMode: provider.mode, checkoutLocale: locale, purchaseDigest: owner,
         purchaseExpiresAt: new Date(now.getTime() + purchaseLifetime), createdAt: now,
       }).onConflictDoNothing({ target: orders.requestKey }).returning();
+      // Roll back both the new order and the one-use grant on any failure.
+      // Existing idempotent retries still require the original proof and locale.
+      if (inserted && age && !await age.consume(tx, "buyer", owner, requestKey.toLowerCase())) {
+        throw new PaymentError(403, "age_required");
+      }
       const [order] = inserted ? [inserted] : await tx.select().from(orders)
         .where(eq(orders.requestKey, requestKey)).for("update");
       if (!matches(order)) throw new PaymentError(404, "not_found");

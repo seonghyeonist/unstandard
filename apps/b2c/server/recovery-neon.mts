@@ -1,3 +1,4 @@
+import {fixed, matchesQuota, record, singleWriter} from "./launch-capacity.mts";
 import type {RecoveryTarget} from "./recovery-target.mts";
 
 export type NeonRecoveryTarget = RecoveryTarget & {
@@ -35,14 +36,14 @@ export async function attestNeonRecoveryTarget(target: NeonRecoveryTarget, apiKe
   }
 
   const projectPath = "https://console.neon.tech/api/v2/projects/" + target.projectId;
-  async function read(url: string, key: string): Promise<Record<string, unknown>> {
+  async function read(url: string, key?: string): Promise<Record<string, unknown>> {
     try {
       const response = await request(url, {method: "GET", redirect: "error", signal: AbortSignal.timeout(8_000),
         headers: {authorization: "Bearer " + apiKey, accept: "application/json"}});
-      if (!response.ok) throw new Error();
+      if (response.status !== 200 || response.redirected) throw new Error();
       const payload = await response.json();
-      const value = payload?.[key];
-      if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error();
+      const value = key === undefined ? payload : payload?.[key];
+      if (!record(value)) throw new Error();
       return value;
     } catch {
       throw new Error("neon_recovery_metadata_unavailable");
@@ -82,5 +83,22 @@ export async function attestNeonRecoveryTarget(target: NeonRecoveryTarget, apiKe
     const nextDay = new Date(Date.parse(created.slice(0, 10)) + 86_400_000);
     const deadline = nextDay.toISOString().slice(0, 10) + created.slice(10);
     if (expires > deadline) throw new Error("recovery_neon_branch_expiry_invalid");
+
+    // Do not rely on the creation receipt alone. Capacity can drift before
+    // reconnect or a replay commit. The endpoint list has no cursor contract.
+    if (!record(project.settings) || !matchesQuota(project.settings.quota) ||
+        !fixed(project.default_endpoint_settings) || !fixed(endpoint)) {
+      throw new Error("recovery_neon_capacity_unconfirmed");
+    }
+    const list = await read(projectPath + "/endpoints");
+    const endpoints = list.endpoints;
+    if (Object.keys(list).length !== 1 || !Array.isArray(endpoints) || endpoints.length !== 2 ||
+        !endpoints.every(e => record(e) && e.project_id === target.projectId && singleWriter(e)) ||
+        !endpoints.some(e => e.id === target.endpointId && e.branch_id === target.branchId &&
+          e.host === target.host && e.disabled === false) ||
+        !endpoints.some(e => typeof e.id === "string" && /^ep-[a-z0-9-]{1,57}$/.test(e.id) &&
+          e.id !== target.endpointId && e.branch_id === target.parentBranchId)) {
+      throw new Error("recovery_neon_capacity_unconfirmed");
+    }
   }
 }

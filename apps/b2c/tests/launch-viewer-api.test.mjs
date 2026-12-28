@@ -161,3 +161,32 @@ test("member inventory rejects cursor drift instead of attesting completeness",a
   });
   await withKey(observerKey,()=>assert.rejects(readLaunchObserverMetadata(reservation,o.fetcher),/neon_metadata_unconfirmed/));
 });
+
+test("a 200 with unavailable project metadata cannot attest either inventory",async()=>{
+  for(const key of [actorKey,observerKey])for(const recoverable of ["false","true"]){
+    const actor=key===actorKey;
+    const reader=actor?readLaunchViewerActor:readLaunchObserverMetadata;
+    for(const missing of [[sentinel],null,{}]){
+      const api=fake(actor?"actor":"observer",(p,q,b)=>{
+        if(p==="/projects"&&q.get("recoverable")===recoverable&&!b.projects.length)
+          b.unavailable_project_ids=missing;
+      });
+      await withKey(key,()=>assert.rejects(reader(reservation,api.fetcher),
+        e=>e.message==="neon_metadata_unconfirmed"&&!String(e).includes(sentinel)));
+    }
+  }
+});
+test("private metadata readers reject inherited Neon credentials before network I/O",async()=>{
+  for(const key of [actorKey,observerKey])for(const inherited of ["NEON_API_KEY","NEON_API_TOKEN","B2C_RECOVERY_NEON_API_KEY"]){
+    const before=process.env[inherited];
+    try{
+      process.env[inherited]=sentinel;
+      const actor=key===actorKey,api=fake(actor?"actor":"observer");
+      const reader=actor?readLaunchViewerActor:readLaunchObserverMetadata;
+      await withKey(key,()=>assert.rejects(reader(reservation,api.fetcher),/neon_metadata_unconfirmed/));
+      assert.equal(api.seen.length,0);
+    }finally{
+      if(before===undefined)delete process.env[inherited];else process.env[inherited]=before;
+    }
+  }
+});

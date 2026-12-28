@@ -1,6 +1,7 @@
 // Pure, inert Launch pilot envelope. No network calls, key input, or authorization.
 // Provider schemas: https://neon.com/docs/reference/api/projects/create-project.md
 // https://neon.com/docs/guides/consumption-limits
+import {quotas,endpointDefaults,fixed,matchesQuota,singleWriter} from "../../server/launch-capacity.mts";
 const uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const digest=/^[a-f0-9]{64}$/;
 const id=/^[a-z0-9-]{1,60}$/;
@@ -17,17 +18,10 @@ export const inCreation=(value,start)=>{
   const time=utcStamp(value);
   return time>=start && time<start+300000;
 };
-const quotas=Object.freeze({
-  active_time_seconds:36000, compute_time_seconds:9000,
-  written_data_bytes:1000000000, data_transfer_bytes:500000000, logical_size_bytes:256000000,
-});
-const endpointDefaults=Object.freeze({
-  autoscaling_limit_min_cu:0.25, autoscaling_limit_max_cu:0.25, suspend_timeout_seconds:300,
-});
 const defaultRegion="aws-us-east-2";
 const oneDay=86400000;
 const retiredDays=7; // Cost scenario only; billing of recoverable storage is unconfirmed.
-const monthDays=30; // Conservative estimate; not an invoice or spend guarantee.
+const monthDays=744/24; // Neon GB-month, not a hard spend cap.
 
 export function launchEnvelope(reservation) {
   const {org,run,lineage,proof,protectedIds,start,deadline,plan}=reservation??{};
@@ -48,10 +42,6 @@ export function launchEnvelope(reservation) {
     branch:{name:"main",database_name:"unstandard_b2c",role_name:"synthetic_owner",annotations}
   }};
 }
-const fixed=values=>values?.autoscaling_limit_min_cu===0.25 &&
-  values?.autoscaling_limit_max_cu===0.25 && [0,300].includes(values?.suspend_timeout_seconds);
-const matchesQuota=value=>Object.entries(quotas).every(([k,v])=>value?.[k]===v);
-
 // The caller must obtain a complete, independent, metadata-only project/branch/endpoint
 // readback using the intended scoped principal. These flags do not create that proof.
 // Initial root must be fresh and no other branch/endpoint can be present before first seed.
@@ -98,10 +88,7 @@ export function assertLaunchEndpoints(projectId,branchIds,endpoints,verifiedPlan
     throw Error("launch_endpoint_unconfirmed");
   for (const e of endpoints) {
     if (!valid(e?.id,/^ep-[a-z0-9-]+$/) || e.project_id!==projectId || !branchIds.includes(e.branch_id) ||
-        e.type!=="read_write" || !fixed(e) || e.group?.size?.min!==1 ||
-        e.group?.size?.max!==1 || e.group?.allow_readable_secondaries!==false ||
-        !Array.isArray(e.group?.computes) || e.group.computes.length!==1 ||
-        e.group.computes[0]?.role!=="read_write")
+        !singleWriter(e))
       throw Error("launch_endpoint_unconfirmed");
   }
   return endpoints.map(e=>e.id);

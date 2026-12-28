@@ -25,7 +25,8 @@ function getReader(kind, fetcher, endpointPath){
   const other=actor?"UNSTANDARD_NEON_LAUNCH_OBSERVER_TOKEN":"UNSTANDARD_NEON_LAUNCH_VIEWER_API_KEY";
   // Only one identity may be present in this process. No fallback to general NEON_API_KEY.
   const token=process.env[secret];
-  if(process.env[other]!==undefined||!token||!check(token,/^[!-~]{16,8192}$/))fail();
+  if([other,"NEON_API_KEY","NEON_API_TOKEN","B2C_RECOVERY_NEON_API_KEY"].some(k=>process.env[k]!==undefined)||
+    !token||!check(token,/^[!-~]{16,8192}$/))fail();
   return async (path,params)=>{
     if(!(actor&&endpointPath&&path===endpointPath)&&!(/^\/(?:auth|users\/me|projects|projects\/[a-z0-9-]{1,60}\/members)$/.test(path)))fail();
     const url=new URL(base+path);
@@ -52,6 +53,11 @@ async function projects(get,org,recoverable){
   for(let i=0;i<20;i++){
     const page=await get("/projects",{org_id:org,recoverable:String(recoverable),limit,...(cursor===undefined?{}:{cursor})});
     if(!Array.isArray(page.projects)||page.projects.length>Number(limit)||!obj(page.pagination))fail();
+    // Neon ProjectsResponse can report a partial list with HTTP 200,
+    // including an empty page when every remaining project timed out.
+    for(const missing of [page.unavailable_project_ids,page.unavailable]){
+      if(missing!==undefined&&(!Array.isArray(missing)||missing.length!==0))fail();
+    }
     // A second continuation scheme makes even an empty recoverable list ambiguous.
     if(Object.keys(page.pagination).some(key=>key!=="cursor"))fail();
     const next=page.pagination.cursor;

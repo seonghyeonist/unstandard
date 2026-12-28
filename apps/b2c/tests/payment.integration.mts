@@ -8,7 +8,10 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { createServer } from "node:http";
 import { chromium, expect } from "@playwright/test";
-import { randomUUID } from "node:crypto";
+import { diditSandbox } from "../server/didit.mts";
+import { ageAdmission, type AgeAdmission } from "../server/age-admission.mts";
+import { readFile } from "node:fs/promises";
+import { createHmac, randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import { eq, inArray, sql } from "drizzle-orm";
 import { connectDatabase, databaseTarget, type Database } from "../db/client.mts";
@@ -85,10 +88,10 @@ after(async () => {
 });
 
 async function app(f: ReturnType<typeof fixture>, payment = f.payment, fixedIp = false, ai?: {wake: () => void},
-  writeAdmission?: WriteAdmission) {
+  writeAdmission?: WriteAdmission, age?: AgeAdmission) {
   const origin = "http://localhost";
   const server = createAppServer(createRepository(db, f.clock), origin, {
-    ai,
+    ai, age, live: age ? false : undefined,
     payment: createPaymentHandler(payment, origin,
       (req) => fixedIp ? "127.0.0.1" : req.headers["x-test-ip"]?.toString(),
       (orderId) => createFunnelRecorder(db, "synthetic")("checkout_open", orderId), writeAdmission),
@@ -102,11 +105,11 @@ async function app(f: ReturnType<typeof fixture>, payment = f.payment, fixedIp =
   let ip = 1;
   const subnet = fixtureNetwork++;
   async function call(route: string, value?: unknown, options: { cookie?: string; origin?: string; signature?: string;
-    key?: string; raw?: string; ip?: string } = {}) {
+    key?: string; raw?: string; ip?: string; didit?: Record<string,string> } = {}) {
     const reply = await fetch(`http://127.0.0.1:${port}${path}${route}`, {
       method: value === undefined && options.raw === undefined ? "GET" : "POST",
       headers: {
-        "Content-Type": "application/json", Origin: options.origin ?? origin,
+        "Content-Type": "application/json", Origin: options.origin ?? origin, ...options.didit,
         "X-Test-IP": options.ip ?? `127.0.${subnet}.${ip++}`,
         ...(options.cookie ? { Cookie: options.cookie } : {}),
         ...(options.key ? { "Idempotency-Key": options.key } : {}),
@@ -1318,4 +1321,81 @@ test("a missed refund webhook is caught by the next paid-order sweep without gro
   assert.ok(current[0].finishedAt);
   assert.equal((await db.select().from(orders).where(eq(orders.id, orderId)))[0].state, "refunded");
   assert.equal((await api.call(card, undefined, {cookie})).status, 410);
+});
+
+test("Didit sandbox: atomic budget, provider retry, signed admission and independent invite proof",async()=>{
+  await pool.query(await readFile(new URL("../ops/didit-sandbox.sql",import.meta.url),"utf8"));
+  const f=fixture();
+  const pin={app:randomUUID(),workflow:randomUUID(),versionId:randomUUID(),version:1};
+  const hook="synthetic-only-raw-signature-secret";
+  const sessionsByOp=new Map<string,string>();
+  let lose=true,lookups=0;
+  const provider=diditSandbox(pin,hook,"offline-test-key",async (input,init)=>{
+    const url=String(input);
+    if(init?.method==="POST"){
+      const op=String(new Headers(init.headers).get("idempotency-key"));
+      assert.equal(url,"https://verification.didit.me/v3/session/");
+      assert.deepEqual(JSON.parse(String(init.body)),{workflow_id:pin.workflow,vendor_data:op});
+      const session=sessionsByOp.get(op)??randomUUID();
+      sessionsByOp.set(op,session);
+      if(lose){lose=false;throw Error("lost");}
+      return Response.json({session_id:session,workflow_id:pin.workflow,workflow_version:1,vendor_data:op,
+        status:"Not Started",reused:false,url:"https://verify.didit.me/session/"+session},{status:201});
+    }
+    lookups++;
+    const pair=[...sessionsByOp].find(([,id])=>url==="https://verification.didit.me/v3/session/"+id+"/decision/?include=events");
+    assert.ok(pair);
+    const node=(node_id:string)=>[{node_id,status:"Approved",warnings:[]}];
+    return Response.json({session_id:pair[1],vendor_data:pair[0],environment:"sandbox",workflow_id:pin.workflow,
+      workflow_version:1,workflow_version_id:pin.versionId,status:"Approved",activity_reviews:[],blocklisted:false,
+      id_verifications:node("ocr"),liveness_checks:node("liveness"),face_matches:node("face_match")});
+  });
+  const gate=ageAdmission(db,provider);
+  const api=await app(f,f.payment,false,undefined,undefined,gate);
+  const cookie=await api.browser(),proof=digestToken(cookie.split("=")[1]),key=randomUUID();
+  const buy=()=>api.call("/orders",{sku,locale:"ko"},{cookie,key});
+  assert.equal((await buy()).status,403);
+  await assert.rejects(gate.start("buyer",proof,key),/age_start_unavailable/);
+  assert.equal(sessionsByOp.size,0);
+  await pool.query("insert into b2c.didit_budget(remaining_cents,deadline) values(60,now()+interval '1 hour')");
+  await assert.rejects(gate.start("buyer",proof,key),/age_start_unavailable/);
+  const links=await Promise.all([gate.start("buyer",proof,key),gate.start("buyer",proof,key)]);
+  assert.equal(links[0],links[1]);
+  assert.equal(sessionsByOp.size,1);
+  const notify=async(index:number)=>{
+    const [vendor_data,session_id]=[...sessionsByOp][index];
+    const timestamp=Math.floor(Date.now()/1000);
+    const raw=JSON.stringify({event_id:randomUUID(),application_id:pin.app,environment:"sandbox",timestamp,
+      status:"Approved",workflow_id:pin.workflow,workflow_version:1,webhook_type:"status.updated",vendor_data,session_id});
+    const didit={"x-timestamp":String(timestamp),"x-signature":createHmac("sha256",hook).update(raw).digest("hex")};
+    const post=()=>api.call("/webhooks/didit",undefined,{raw,didit});
+    assert.deepEqual((await Promise.all([post(),post()])).map(r=>r.status),[200,200]);
+  };
+  await notify(0);
+  assert.equal(lookups,1);
+  assert.equal((await api.call("/orders",{sku,locale:"ko"},{cookie,key:randomUUID()})).status,403);
+  const {orderId,transactionId}=await api.order(cookie,key);
+  assert.equal((await api.postEvent(await api.completed(orderId,transactionId))).status,200);
+  const buyer=(await api.call("/orders/claim",{orderId},{cookie})).cookie;
+  assert.ok(buyer);
+  assert.equal((await api.call(card+"/input",cardInput,{cookie:buyer})).status,202);
+  await runPersonalCardJobs(db,f.clock,1,undefined,orderId);
+  const invite=await api.call("/me/invite",{},{cookie:buyer});
+  assert.equal(invite.status,201);
+  const token=new URLSearchParams(invite.body.url.split("#")[1]).get("token");
+  assert.ok(token);
+  const partner=await api.browser(),guest=digestToken(partner.split("=")[1]);
+  const claim=(identity:string)=>api.call("/invites/claim",{token,consent:true,locale:"ko",timeZone:"Asia/Seoul"},{cookie:identity});
+  assert.equal((await claim(partner)).status,404);
+  await assert.rejects(gate.start("partner",proof,digestToken(token)),/age_start_unavailable/);
+  await gate.start("partner",guest,digestToken(token));
+  await assert.rejects(gate.start("buyer",proof,randomUUID()),/age_start_unavailable/);
+  await notify(1);
+  assert.equal((await claim(cookie)).status,404);
+  const joined=await Promise.all([claim(partner),claim(partner)]);
+  assert.deepEqual(joined.map(r=>r.status).sort(),[200,404]);
+  assert.equal(lookups,2);
+  assert.equal((await pool.query("select remaining_cents from b2c.didit_budget")).rows[0].remaining_cents,0);
+  assert.equal((await pool.query("select count(*)::int as n from b2c.didit_attempt where state='used'")).rows[0].n,2);
+  await pool.query("drop table b2c.didit_event,b2c.didit_attempt,b2c.didit_budget");
 });

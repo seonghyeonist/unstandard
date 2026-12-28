@@ -4,11 +4,18 @@ const uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const sha=/^[a-f0-9]{64}$/;
 const forbidden=/^(?:B2C_(?:LIVE_|POLAR_|CLOUDFLARED$|PINGGY_FREE$|LOCALHOST_RUN$|LOCAL_MAIL_SINK$|PRIVATE_MAIL_LEDGER$)|CI$|GITHUB_ACTIONS$)/;
 
+// Keep the private sender and the IDs-only observer on the same recipient
+// contract. Only the independently reserved ledger binds the exact mailbox.
+export function privateGmailInbox(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 254 &&
+    /^[a-z0-9_+-]+(?:\.[a-z0-9_+-]+)*@gmail\.com$/i.test(value);
+}
+
 export function privateResendScope(env: NodeJS.ProcessEnv) {
   const runId=env.B2C_PRIVATE_MAIL_RUN_ID ?? "";
   const host="unstandard-rehearsal-"+runId.replaceAll("-","")+".onrender.com";
   const origin="https://"+host;
-  if(env.RENDER !== "true" || !/^srv-[a-z0-9]+$/.test(env.RENDER_SERVICE_ID ?? "") ||
+  if(!privateGmailInbox(env.B2C_TEST_INBOX) || env.RENDER !== "true" || !/^srv-[a-z0-9]+$/.test(env.RENDER_SERVICE_ID ?? "") ||
       env.RENDER_SERVICE_ID !== env.B2C_PRIVATE_EXPECT_SERVICE_ID ||
       !uuid.test(runId) || env.B2C_ORIGIN !== origin || env.RENDER_EXTERNAL_URL !== origin ||
       env.RENDER_EXTERNAL_HOSTNAME !== host ||

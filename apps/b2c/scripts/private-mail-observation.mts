@@ -1,8 +1,9 @@
+import {privateGmailInbox} from "./private-resend-scope.mts";
+
 // Independent observer only. No credentials, send, inbox body, live arm or file IO.
 // Provider contract: https://resend.com/docs/api-reference/emails/list-emails
 // Gmail query: https://support.google.com/mail/answer/7190
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
-const inboxPattern = /^[a-z0-9_+-]+(?:\.[a-z0-9_+-]+)*@gmail\.com$/i;
 // Conservative subset of RFC Message-ID atoms; reject query syntax, whitespace,
 // quoted literals or exotic provider formats rather than guessing/canonicalizing.
 const rfcId = /^<([a-z0-9_+.-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+)>$/i;
@@ -31,7 +32,7 @@ export async function observePrivateMailDelivery(scope: Scope, listMetadata: () 
     // Capture the pre-reviewed scope before yielding to the independent adapters.
     const {providerReceiptId, inbox, start, end} = structuredClone(scope);
     if (typeof providerReceiptId !== "string" || providerReceiptId.length !== 36 || !uuid.test(providerReceiptId) ||
-        typeof inbox !== "string" || inbox.length > 254 || !inboxPattern.test(inbox) ||
+        !privateGmailInbox(inbox) ||
         !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start <= 0 ||
         start >= end || end - start > 15 * 60_000 || start > now) return invalid();
     const page = await listMetadata();
@@ -51,6 +52,17 @@ export async function observePrivateMailDelivery(scope: Scope, listMetadata: () 
         !empty(row.cc) || !empty(row.bcc) || !empty(row.reply_to) || row.scheduled_at !== null ||
         row.last_event !== "delivered" ||
         typeof row.message_id !== "string" || row.message_id.length > 254) return invalid();
+    // A matching UUID alone cannot distinguish a duplicate delivery under a
+    // different UUID. Check the full metadata page before querying Gmail.
+    for (const other of page.data) {
+      if (other === row) continue;
+      if (other.message_id === row.message_id) return invalid();
+      if (typeof other.from !== "string") return invalid();
+      if (other.from.toLowerCase().includes(row.from)) {
+        const time = providerTime(other.created_at);
+        if (time >= start && time < end) return invalid();
+      }
+    }
     const match = rfcId.exec(row.message_id);
     if (!match) return invalid();
     // Never derive the RFC ID from the provider receipt UUID or return the
@@ -61,7 +73,8 @@ export async function observePrivateMailDelivery(scope: Scope, listMetadata: () 
         " -in:spam -in:trash",
       max_results: 2,
     });
-    if (!object(result) || !Array.isArray(result.message_ids) ||
+    if (!object(result) || Object.keys(result).some(k => k !== "message_ids" && k !== "next_page_token") ||
+        !Array.isArray(result.message_ids) ||
         result.message_ids.length !== 1 ||
         typeof result.message_ids[0] !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(result.message_ids[0]) ||
         !(result.next_page_token === null || result.next_page_token === undefined)) return invalid();

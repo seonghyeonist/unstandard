@@ -5,7 +5,7 @@ import {privateResendScope} from "../scripts/private-resend-scope.mts";
 const runId="11111111-1111-4111-8111-111111111111";
 const host="unstandard-rehearsal-"+runId.replaceAll("-","")+".onrender.com", origin="https://"+host;
 const env={
-  RENDER:"true",RENDER_SERVICE_ID:"srv-dummy",B2C_PRIVATE_EXPECT_SERVICE_ID:"srv-dummy",
+  B2C_TEST_INBOX:"approved.synthetic+test@gmail.com",RENDER:"true",RENDER_SERVICE_ID:"srv-dummy",B2C_PRIVATE_EXPECT_SERVICE_ID:"srv-dummy",
   B2C_PRIVATE_MAIL_RUN_ID:runId,B2C_ORIGIN:origin,RENDER_EXTERNAL_URL:origin,RENDER_EXTERNAL_HOSTNAME:host,
   B2C_TEST_MAIL_FROM:"rehearsal@unstandard.app",B2C_TEST_RESEND_KEY:"re_DUMMY_SCOPE_ONLY",
   B2C_PRIVATE_RESEND_KEY_SCOPE:"verified-domain-sending-access",
@@ -29,4 +29,9 @@ test("real private mail scope permits only the dedicated reviewed synthetic send
     {NODE_TLS_REJECT_UNAUTHORIZED:"0"}, {CI:""}, {GITHUB_ACTIONS:"false"},
     {B2C_LIVE_RESEND_KEY:"dummy"}, {B2C_POLAR_ACCESS_TOKEN:"dummy"}, {B2C_CLOUDFLARED:"dummy"},
   ]) assert.throws(()=>privateResendScope({...env,...invalid}),/private_resend_scope_invalid/);
+});
+
+test("fixture refuses inboxes that the Gmail-only observer cannot correlate",()=>{
+  for(const inbox of ["","approved@example.test","a..b@gmail.com","x".repeat(246)+"@gmail.com"])
+    assert.throws(()=>privateResendScope({...env,B2C_TEST_INBOX:inbox}),/private_resend_scope_invalid/);
 });

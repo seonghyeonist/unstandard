@@ -33,7 +33,7 @@ export function launchAdapter(job,broker,baseline,clock) {
   return Object.freeze({async retire(guard) {
     let pinned=target, stamp=created;
     // Pin the first observation even across the lost-create re-read before CAS.
-    let first;
+    let first, sighted=false;
     async function inventory() {
       const auth=structuredClone(await inspect());
       if (auth.org!==org || auth.identity!==actor || auth.role!==role ||
@@ -61,6 +61,9 @@ export function launchAdapter(job,broker,baseline,clock) {
           !(time>=start && time<start+300000) || new Date(time).toISOString()!==p.created_at ||
           (pinned!==null && (p.id!==pinned || time!==stamp)) ||
           (first && (p.id!==first.id || time!==first.time))) throw Error("unsafe_launch_target");
+      // A recoverable row alone cannot prove a prior active sighting. A
+      // restarted runner needs separate durable evidence, not a guessed bind.
+      if(view.recoverable.includes(p)&&!sighted)throw Error("launch_sighting_unconfirmed");
       first??={id:p.id,time};
       return {active:view.active.includes(p)?[p]:[],recoverable:view.recoverable.includes(p)?[p]:[],complete:true};
     }
@@ -77,8 +80,12 @@ export function launchAdapter(job,broker,baseline,clock) {
       },
       async removeBound(_,id) {
         const {active:[p]}=await inventory();
-        if (!p || p.id!==id || pinned!==id || await guard.held(id)!==true)
-          throw Error("lost_neon_lease");
+        if (!p || p.id!==id || pinned!==id)throw Error("lost_neon_lease");
+        // The broker must commit the fenced sighting before returning.
+        // control.sql deliberately refuses Neon arm/sight for now.
+        await guard.sight(id);
+        if(await guard.held(id)!==true)throw Error("lost_neon_lease");
+        sighted=true;
         await remove(id);
       },
     },clock);

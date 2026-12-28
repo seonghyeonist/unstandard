@@ -238,3 +238,31 @@ test("external executor never reaches Render DELETE when journal COMMIT acknowle
   assert.equal(journal.calls.filter(c=>c.sql.startsWith("INSERT INTO outer_guard.claims")).length,1);
   assert.equal(journal.calls.at(-1).sql,"COMMIT");
 });
+
+test("a 200 null detail never proves absence or permits retiring the next resource",async()=>{
+  const f=fixture(),scope=verifyManifest(signedManifest(),trust);
+  f.records.delete(services[0].id);
+  const provider=outerReadAdapter(scope,"dummy-only",(url,opts)=>
+    url.endsWith("/services/"+services[0].id)?Response.json(null):f.read(url,opts));
+  const r=runStep(f,{provider});
+  await assert.rejects(r.step(),/outer_provider_read_unconfirmed/);
+  assert.equal(r.absent.size,0);
+  assert.equal(r.claimed.size,0);
+  assert.equal(r.deletes.length,0);
+});
+
+test("report deadline crossings during remote deletion, CAS denial or final absence commit",async()=>{
+  const end=Date.parse(deadline);
+  for(const phase of ["delete","denied","absent"]){
+    let clock=end-1000;
+    const f=fixture(),r=runStep(f,{clock:()=>clock,gateEnvelope:gateFor(manifest,{
+      observedAt:new Date(end-30000).toISOString(),expiresAt:new Date(end+30000).toISOString()})});
+    if(phase==="delete")r.options.deleteExact=async()=>{clock=end;};
+    if(phase==="denied")r.guard.claim=async()=>{clock=end;return false;};
+    if(phase==="absent"){
+      f.records.clear();f.clearDisk();
+      r.guard.markAbsent=async(_hash,target)=>{if(target===services[2].id)clock=end;return true;};
+    }
+    assert.equal((await r.step()).breached,true,phase);
+  }
+});

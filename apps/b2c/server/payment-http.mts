@@ -1,3 +1,4 @@
+import type {AgeAdmission} from "./age-admission.mts";
 import type { HttpRequest, HttpResponse } from "./request.mts";
 import { isIP } from "node:net";
 import { InvalidWebhook, sku, uuidPattern } from "./payment-provider.mts";
@@ -50,7 +51,7 @@ export function createPaymentHandler(payment: Payments, origin: string, platform
     const denied = await writeAdmission?.();
     if (denied) throw new PaymentError(503, denied);
   }
-  return async (req: HttpRequest, res: HttpResponse, path: string) => {
+  return async (req: HttpRequest, res: HttpResponse, path: string, age?: AgeAdmission) => {
     if (!routes.has(path)) return false;
     try {
       if (req.method !== "POST") {
@@ -110,7 +111,7 @@ export function createPaymentHandler(payment: Payments, origin: string, platform
             (input.locale !== "en" && input.locale !== "ko") || Object.keys(input).length !== 2) {
             throw new PaymentError(422, "invalid_order");
           }
-          const order = await payment.createOrder(requestKey, owner, input.locale);
+          const order = await payment.createOrder(requestKey, owner, input.locale, age);
           if (order.checkoutUrl) await onCheckoutOpen?.(order.id);
           json(res, order.transactionId ? (order.created ? 201 : 200) : 202, { orderId: order.id, transactionId: order.transactionId, checkoutUrl: order.checkoutUrl });
         } else {

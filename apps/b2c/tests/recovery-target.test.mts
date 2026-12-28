@@ -5,6 +5,7 @@ import {tmpdir} from "node:os";
 import {join} from "node:path";
 import test from "node:test";
 import {matchRecoveryUrl, verifyRecoveryTargetIdentity, type RecoveryTarget} from "../server/recovery-target.mts";
+import {quotas, endpointDefaults} from "../server/launch-capacity.mts";
 import type {NeonRecoveryTarget} from "../server/recovery-neon.mts";
 import {recoveryReceiptHash} from "../server/recovery-receipt.mjs";
 import {recoveryRecordTags, openRecoveryLedger, sealLocalDeletionLedger, sealRecoveryLedger, verifySealedDeletionLedger} from "../server/recovery-envelope.mts";
@@ -83,11 +84,12 @@ test("restore preflight obtains one trusted grant before probing the pinned data
     operatorToken: "a".repeat(64), checkpoint: {...checkpoint, receiptHash}, target, connectionString, ledgerKey,
     neonApiKey: "fixture-token-for-neon"};
   const metadata = {
-    project: {id: target.projectId, org_id: target.organizationId, pg_version: 17},
+    project: {id: target.projectId, org_id: target.organizationId, pg_version: 17,
+      settings: {quota: quotas}, default_endpoint_settings: endpointDefaults},
     branch: {id: target.branchId, project_id: target.projectId, parent_id: target.parentBranchId,
       default: false, protected: false, current_state: "ready"},
     endpoint: {id: target.endpointId, project_id: target.projectId, branch_id: target.branchId,
-      host: target.host, type: "read_write", disabled: false},
+      host: target.host, type: "read_write", disabled: false, ...endpointDefaults},
   };
   const metadataFetch = (authority: () => Response, provider = metadata): typeof fetch => async (input, options) => {
     const url = new URL(String(input));
@@ -97,6 +99,11 @@ test("restore preflight obtains one trusted grant before probing the pinned data
     assert.equal(options?.redirect, "error");
     if (url.pathname.endsWith("/branches/" + target.branchId)) return Response.json({branch: provider.branch});
     if (url.pathname.endsWith("/endpoints/" + target.endpointId)) return Response.json({endpoint: provider.endpoint});
+    if (url.pathname.endsWith("/endpoints")) {
+      const group = {size: {min: 1, max: 1}, allow_readable_secondaries: false, computes: [{role: "read_write"}]};
+      return Response.json({endpoints: [{...provider.endpoint, group},
+        {...provider.endpoint, group, id: "ep-source", branch_id: target.parentBranchId, host: "ep-source.us-east-2.aws.neon.tech"}]});
+    }
     assert.equal(url.pathname, "/api/v2/projects/" + target.projectId);
     return Response.json({project: provider.project});
   };

@@ -27,7 +27,10 @@ expected_origin="https://unstandard-rehearsal-${B2C_PRIVATE_MAIL_RUN_ID//-/}.onr
 [[ ${B2C_ORIGIN:-} == "$expected_origin" && ${RENDER_EXTERNAL_URL:-} == "$expected_origin" &&
    ${RENDER_EXTERNAL_HOSTNAME:-} == "${expected_origin#https://}" ]] ||
   fail "private_mail_origin_mismatch"
-[[ -n ${B2C_TEST_INBOX:-} && -f scripts/verify-protected-https.mts ]] || fail "private_mail_fixture_missing"
+[[ -f scripts/verify-protected-https.mts ]] || fail "private_mail_fixture_missing"
+# Check the same Gmail-only envelope as the observer before accepting secrets.
+[[ ${B2C_TEST_INBOX:-} =~ ^[a-zA-Z0-9_+-]+(\.[a-zA-Z0-9_+-]+)*@[gG][mM][aA][iI][lL]\.[cC][oO][mM]$ &&
+   ${#B2C_TEST_INBOX} -le 254 ]] || fail "private_mail_shell_preflight_failed"
 for name in $(compgen -e); do
   case "$name" in B2C_LIVE_*|B2C_POLAR_*|B2C_CLOUDFLARED|B2C_PINGGY_FREE|B2C_LOCALHOST_RUN|B2C_LOCAL_MAIL_SINK)
     fail "private_mail_forbidden_configuration";;

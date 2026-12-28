@@ -158,3 +158,20 @@ test("Render database uses owner identity and verifies disappearance despite a l
   assert.ok(await reconcile(db,provider,guard,wait));
   assert.equal(removed,1);
 });
+
+test("Launch cannot bind or certify a recoverable-only candidate without an active sighting",async()=>{
+  const f=launchFixture();
+  f.view.active=f.old;f.view.recoverable=[f.p];
+  let binds=0;
+  await assert.rejects(f.adapter().retire({...guard,bind:async()=>{binds++;}}),/launch_sighting_unconfirmed/);
+  assert.equal(binds,0);
+  assert.deepEqual(f.removed,[]);
+});
+test("Launch must commit the exact active sighting before its last lease check and deletion",async()=>{
+  const f=launchFixture();
+  await assert.rejects(f.adapter().retire({...guard,sight:async id=>{
+    assert.equal(id,f.p.id);
+    throw Error("sighting_commit_unknown");
+  }}),/sighting_commit_unknown/);
+  assert.deepEqual(f.removed,[]);
+});

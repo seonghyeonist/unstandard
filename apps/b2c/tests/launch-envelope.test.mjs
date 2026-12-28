@@ -35,6 +35,7 @@ test("Launch synthetic envelope fixes quotas, PG17 and independent cleanup time"
     assert.throws(()=>launchEnvelope({...reservation,...change}),/invalid_launch_envelope/);
   const cost=launchCostScenario(reservation);
   assert.equal(cost.hardSpendCap,false);
+  assert.ok(Math.abs(cost.storageIllustrationUSD-(0.512*0.35+0.20)*192/744)<1e-10);
   assert.ok(Math.abs(cost.quotaComputeUSD-0.265)<1e-8);
   assert.ok(Math.abs(cost.fixedTwoEndpointComputeUSD-1.272)<1e-8);
 });

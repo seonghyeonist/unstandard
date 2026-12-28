@@ -76,3 +76,25 @@ test("approved scope is validated before provider calls and frozen across awaits
     assert(query.includes(scope.inbox));assert(!query.includes(mutable.inbox));return found;
   },start+2000);
 });
+
+test("another rehearsal send in the same window invalidates a unique matching provider receipt",async()=>{
+  const extra={...record,id:"22222222-2222-4222-8222-222222222222",
+    message_id:"<second@example.test>",last_event:"queued"};
+  let searches=0;
+  await assert.rejects(observePrivateMailDelivery(scope,async()=>page([record,extra]),
+    async()=>{searches++;return found;},start+2000),rejection);
+  assert.equal(searches,0);
+  // Other historical runs and unrelated senders are allowed.
+  await run(page([record,{...extra,created_at:"2026-12-27T23:59:59Z"},{...extra,
+    id:"33333333-3333-4333-8333-333333333333",from:"other@example.test",message_id:null}]));
+});
+
+test("two provider receipts cannot share one RFC Message-ID as proof",async()=>{
+  await assert.rejects(run(page([record,{...record,id:"22222222-2222-4222-8222-222222222222",
+    from:"other@example.test"}])),rejection);
+});
+
+test("observer refuses a Gmail payload beyond the IDs-only contract",async()=>{
+  for(const extra of [{body:"unexpected"},{messages:[]},{nextPageToken:"more"}])
+    await assert.rejects(run(page(),{...found,...extra}),rejection);
+});
