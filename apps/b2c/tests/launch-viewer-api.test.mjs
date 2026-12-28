@@ -148,3 +148,16 @@ test("Viewer compute: reject ambiguous lists, stale or absent nested times, repl
     assert.equal(a.seen.length,7);
   }
 });
+
+test("recoverable inventory rejects a conflicting continuation on an empty page",async()=>{
+  const a=fake("actor",(path,q,body)=>{
+    if(path==="/projects"&&q.get("recoverable")==="true")body.pagination.next="more";
+  });
+  await withKey(actorKey,()=>assert.rejects(readLaunchViewerActor(reservation,a.fetcher),/neon_metadata_unconfirmed/));
+});
+test("member inventory rejects cursor drift instead of attesting completeness",async()=>{
+  const o=fake("observer",(path,q,body)=>{
+    if(path.endsWith("/members")&&q.has("cursor"))body.pagination={cursor:"more"};
+  });
+  await withKey(observerKey,()=>assert.rejects(readLaunchObserverMetadata(reservation,o.fetcher),/neon_metadata_unconfirmed/));
+});

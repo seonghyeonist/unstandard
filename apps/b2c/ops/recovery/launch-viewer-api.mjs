@@ -52,6 +52,8 @@ async function projects(get,org,recoverable){
   for(let i=0;i<20;i++){
     const page=await get("/projects",{org_id:org,recoverable:String(recoverable),limit,...(cursor===undefined?{}:{cursor})});
     if(!Array.isArray(page.projects)||page.projects.length>Number(limit)||!obj(page.pagination))fail();
+    // A second continuation scheme makes even an empty recoverable list ambiguous.
+    if(Object.keys(page.pagination).some(key=>key!=="cursor"))fail();
     const next=page.pagination.cursor;
     // GET /projects uses .cursor, and the last empty page repeats the previous cursor.
     // A first empty page is accepted only with the documented pagination envelope.
@@ -94,6 +96,7 @@ async function members(get,projectId){
       if(rows.some(x=>x.user_id===p.user_id||x.member_id===p.member_id))fail();
       rows.push(p);
     }
+    if(page.pagination&&Object.keys(page.pagination).some(key=>key!=="next"&&key!=="prev"))fail();
     const next=page.pagination?.next;
     if(next===undefined)return rows;
     if(!cursorOK(next)||seen.has(next)||page.project_members.length===0)fail();
