@@ -5,6 +5,8 @@ import type { MailSink } from "./payments.mts";
 import { mailbox } from "./support.mts";
 
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
+const validUuid = (value: unknown): value is string =>
+  typeof value === "string" && value.length === 36 && uuid.test(value);
 
 // The notice-only transport never includes links.
 // Live reconciliation must keep working even if no delivery adapter is available.
@@ -25,7 +27,7 @@ export async function createMailSink(env: NodeJS.ProcessEnv, live: boolean, requ
       throw new Error("private_mail_sink_required");
     }
     return async (message) => {
-      if (!uuid.test(message.id)) throw new Error("invalid_message");
+      if (!validUuid(message.id)) throw new Error("invalid_message");
       const file = join(dir, message.id + ".json");
       const body = JSON.stringify(message);
       try {
@@ -42,7 +44,7 @@ export async function createMailSink(env: NodeJS.ProcessEnv, live: boolean, requ
   if (path || env.B2C_TEST_MAIL_TRANSPORT !== "resend-isolated" || !from || !to ||
       !key || env.B2C_PAYMENT_MODE !== "sandbox") throw new Error("test_delivery_not_configured");
   return async ({id, kind, url, to: recipient}) => {
-    if (!uuid.test(id) || to !== recipient || (kind !== "purchase" && kind !== "recovery"))
+    if (!validUuid(id) || to !== recipient || (kind !== "purchase" && kind !== "recovery"))
       throw new Error("test_mail_scope_mismatch");
     const ko = new URL(url).searchParams.get("lang") === "ko";
     const subject = kind === "purchase"
@@ -57,7 +59,7 @@ export async function createMailSink(env: NodeJS.ProcessEnv, live: boolean, requ
           text: subject + "\n" + (ko ? "이 메일은 전달 시험용이며 결제나 접근 권한 변경은 없습니다." :
             "Delivery test only. No charge or access change.")}),
       });
-      if (!response.ok || !uuid.test((await response.json())?.id)) throw new Error();
+      if (!response.ok || !validUuid((await response.json())?.id)) throw new Error();
     } catch {
       throw new Error("test_mail_unconfirmed");
     }
@@ -79,7 +81,7 @@ function transactionalSink(env: NodeJS.ProcessEnv, live: boolean, request: typeo
     throw new Error("invalid_delivery_scope");
   }
   return async ({id, kind, url, to}) => {
-    if (!uuid.test(id) || !mailbox(to) || (!live && to !== inbox) ||
+    if (!validUuid(id) || !mailbox(to) || (!live && to !== inbox) ||
         (kind !== "purchase" && kind !== "recovery")) throw new Error("invalid_recipient_or_message");
     const purchase = kind === "purchase";
     const match = /^\/recover\?lang=(ko|en)(?:#token=([a-zA-Z0-9_-]{43}))?$/.exec(url.slice(origin.length));
@@ -101,8 +103,7 @@ function transactionalSink(env: NodeJS.ProcessEnv, live: boolean, request: typeo
       });
       if (!response.ok) throw new Error();
       const receipt = (await response.json())?.id;
-      if (observePrivateReceipt && (typeof receipt !== "string" || receipt.length !== 36)) throw new Error();
-      if (!uuid.test(receipt)) throw new Error();
+      if (!validUuid(receipt)) throw new Error();
       // Rehearsal observers receive only the validated provider delivery ID.
       // No request headers, recipient, URL or response body are forwarded.
       if (observePrivateReceipt) observePrivateReceipt(receipt);

@@ -33,20 +33,28 @@ export function assertLaunchViewerPrecreate(reservation, actor, observer) {
     !Array.isArray(observer.active)||!Array.isArray(observer.recoverable)||
     observer.recoverable.length!==0||
     !sameSet(Array.from(observer.active,p=>p?.id),protectedIds)||
-    !observer.active.every(p=>p.org_id===org)||
+    !observer.active.every(p=>p.org_id===org&&p.effective_project_permission==="ADMIN")||
     !Array.isArray(observer.memberships)||
     !sameSet(Array.from(observer.memberships,p=>p?.projectId),protectedIds))fail();
+  let observerMemberId;
   for(const m of observer.memberships){
     if(m.complete!==true||!Array.isArray(m.data)||
        !Array.from(m.data,p=>p?.user_id).every(x=>match(x,UUID))||
-       new Set(m.data.map(p=>p.user_id)).size!==m.data.length)fail();
+       !Array.from(m.data,p=>p?.member_id).every(x=>match(x,UUID))||
+       new Set(m.data.map(p=>p.user_id)).size!==m.data.length||
+       new Set(m.data.map(p=>p.member_id)).size!==m.data.length)fail();
     const row=m.data.find(p=>p.user_id===actorUserId);
     if(!row||row.member_id!==actorMemberId||row.org_role!=="viewer"||
        row.project_role!=="viewer"||row.effective_project_permission!=="VIEWER"||
        row.grant_source!=="org_role_default"||
        row.org_default_project_permission!=="VIEWER"||
        row.explicit_project_permission!=null)fail();
-    if(!m.data.some(p=>p.user_id===observerUserId))fail();
+    const observed=m.data.find(p=>p.user_id===observerUserId);
+    if(!observed||observed.effective_project_permission!=="ADMIN"||
+       observed.member_id===actorMemberId||observed.member_id===actorUserId||
+       observed.member_id===observerUserId||
+       (observerMemberId!==undefined&&observed.member_id!==observerMemberId))fail();
+    observerMemberId=observed.member_id;
   }
   return Object.freeze({org,actorUserId,actorMemberId,observerUserId,
     protectedIds:Object.freeze([...protectedIds].sort()),mode:"metadata_only"});

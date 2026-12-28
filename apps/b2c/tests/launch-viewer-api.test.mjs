@@ -122,7 +122,9 @@ test("Viewer compute: no endpoint access with untrusted selection, identity or m
   const o=await observed();
   for(const [obs,target,edit] of [[o,{...pin,projectId:"other"}],[o,{...pin,start:"0"}],
     [{...o,readOnly:false},pin],[o,pin,defects["wrong identity"]],[o,pin,defects["elevated Viewer"]],
-    [{...o,memberships:[]},pin]]){
+    [{...o,memberships:[]},pin],
+    [{...o,active:o.active.map(p=>({...p,effective_project_permission:"VIEWER"}))},pin],
+    [{...o,memberships:o.memberships.map(m=>({...m,data:m.data.map(p=>p.user_id===observerId?{...p,member_id:memberId}:p)}))},pin]]){
     const a=fake("actor",edit);
     await withKey(actorKey,()=>assert.rejects(()=>verifyLaunchViewerCompute(reservation,obs,target,a.fetcher),/neon_metadata_unconfirmed/));
     assert(!a.seen.some(x=>x.endsWith("/endpoints")));

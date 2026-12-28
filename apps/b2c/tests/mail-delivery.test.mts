@@ -124,3 +124,24 @@ test("rehearsal transactional receipt observer forwards only the exact provider 
     B2C_LIVE_RESEND_KEY: "fixture",
   }, true, async () => Response.json({id:receipt}), record), /private_receipt_observer_scope_invalid/);
 });
+
+const strictReceiptOrigin = "https://fixture.example.test";
+for (const [label, settings, live, url, error] of [
+  ["isolated notice",env, false, message.url, "test_mail_unconfirmed"],
+  ["sandbox transactional",{...env, B2C_ORIGIN:strictReceiptOrigin, B2C_TEST_MAIL_TRANSPORT:"resend-recovery"}, false,
+    strictReceiptOrigin + "/recover?lang=ko#token=" + "x".repeat(43), "delivery_unconfirmed"],
+  ["live transactional",{B2C_PAYMENT_MODE:"live", NODE_ENV:"production", B2C_ORIGIN:"https://unstandard.app",
+    B2C_LIVE_MAIL_CONFIRM:"deliver-b2c-live", B2C_LIVE_MAIL_FROM:env.B2C_TEST_MAIL_FROM,
+    B2C_LIVE_RESEND_KEY:"fixture"}, true,
+    "https://unstandard.app/recover?lang=ko#token=" + "x".repeat(43), "delivery_unconfirmed"],
+] as const) {
+  test(label + " rejects non-string provider receipts instead of silently completing delivery", async () => {
+    const receipt = randomUUID();
+    for (const malformed of [[receipt], {id:receipt}, receipt + "\n", null]) {
+      const sink = await createMailSink(settings, live, async () => Response.json({id:malformed}));
+      await assert.rejects(sink({...message,url}), {message:error});
+    }
+    const sink = await createMailSink(settings, live, async () => Response.json({id:receipt}));
+    await sink({...message,url});
+  });
+}
