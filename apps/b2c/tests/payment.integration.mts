@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -10,7 +10,6 @@ import { createServer } from "node:http";
 import { chromium, expect } from "@playwright/test";
 import { diditSandbox } from "../server/didit.mts";
 import { ageAdmission, type AgeAdmission } from "../server/age-admission.mts";
-import { readFile } from "node:fs/promises";
 import { createHmac, randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import { eq, inArray, sql } from "drizzle-orm";
