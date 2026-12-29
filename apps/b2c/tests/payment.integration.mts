@@ -1360,7 +1360,7 @@ test("Didit sandbox: atomic budget, provider retry, signed admission and indepen
   assert.equal((await buy()).status,403);
   await assert.rejects(gate.start("buyer",proof,key),/age_start_unavailable/);
   assert.equal(sessionsByOp.size,0);
-  await pool.query("insert into b2c.didit_budget(remaining_cents,deadline) values(90,now()+interval '1 hour')");
+  await pool.query("insert into b2c.didit_budget(remaining_cents,deadline) values(60,now()+interval '1 hour')");
   await assert.rejects(gate.start("buyer",proof,key),/age_start_unavailable/);
   const links=await Promise.all([gate.start("buyer",proof,key),gate.start("buyer",proof,key)]);
   assert.equal(links[0],links[1]);
@@ -1401,6 +1401,8 @@ test("Didit sandbox: atomic budget, provider retry, signed admission and indepen
   const joined=await Promise.all([claim(partner),claim(partner)]);
   assert.deepEqual(joined.map(r=>r.status).sort(),[200,404]);
   assert.equal(lookups,2);
+  assert.equal((await pool.query("select remaining_cents from b2c.didit_budget")).rows[0].remaining_cents,0);
+  await pool.query("update b2c.didit_budget set remaining_cents=30");
   const thirdCookie=await api.browser(),thirdProof=digestToken(thirdCookie.split("=")[1]),thirdKey=randomUUID();
   await gate.start("buyer",thirdProof,thirdKey);
   const pending=notify(2);
