@@ -16,6 +16,7 @@ export async function expireNeon(lease, authority, {
   const name = "unstandard-rehearsal-" + run;
   let pinned;
   let confirmations = 0;
+  const limit = authority.singleAttempt === true ? 1 : 3;
   let attempts = 0;
   // At most 11 × 4 list requests and 3 deletes per alarm.
   for (let i = 0; i < 11; i++) {
@@ -41,7 +42,7 @@ export async function expireNeon(lease, authority, {
       continue;
     }
     confirmations = 0;
-    if (attempts < 3 && i >= attempts * 3) {
+    if (attempts < limit && i >= attempts * 3) {
       attempts++;
       try { await authority.removeBound(run, pinned); }
       catch (error) { if (error?.code !== "outcome_unknown") throw error; }

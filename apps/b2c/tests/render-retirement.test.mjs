@@ -11,7 +11,7 @@ const job={run,lineage,scope:"b".repeat(64),reserved_at:new Date(start),kind:"se
 const item={id:"srv-aaaaaaaa",ownerId:job.owner_id,environmentId:job.parent_ref,
   createdAt:new Date(start+500).toISOString(),name:"unstandard-rehearsal-"+run.replaceAll("-","")};
 const wait=async()=>{};
-const guard={held:async()=>true,bind:wait,sight:wait};
+const guard={held:async()=>true,bind:async()=>true,sight:async()=>true,claim:async()=>true};
 
 test("Render lost create and delete responses require durable binding, list and detail twice",async()=>{
   let deleted=false,bound=false,reads=0;
@@ -74,7 +74,7 @@ function launchFixture(role="viewer") {
     readOnly:true,activeComplete:true,recoverableComplete:true,active:[...old,p],recoverable:[]};
   const removed=[];
   const broker={inspect:async()=>auth,observer:{inventory:async()=>view},
-    removeBound:async id=>{removed.push(id);view.active=old;view.recoverable=[p];}};
+    removeBound:async id=>{removed.push(id);view.active=old;view.recoverable=[p];return {accepted:true,id};}};
   const adapter=()=>launchAdapter(scope,broker,baseline,{now:()=>start+72000001,sleep:wait});
   return {scope,baseline,old,p,auth,view,broker,removed,adapter};
 }
@@ -88,7 +88,7 @@ for (const role of ["viewer","collaborator"]) {
     scope.lineage=randomUUID();
     let binds=0;
     const proof=await instance.retire({...guard,bind:async(id,time)=>{
-      assert.equal(id,p.id);assert.equal(time.toISOString(),p.created_at);binds++;
+      assert.equal(id,p.id);assert.equal(time.toISOString(),p.created_at);binds++;return true;
     }});
     assert.equal(binds,1);
     assert.deepEqual(removed,[p.id]);
@@ -174,4 +174,27 @@ test("Launch must commit the exact active sighting before its last lease check a
     throw Error("sighting_commit_unknown");
   }}),/sighting_commit_unknown/);
   assert.deepEqual(f.removed,[]);
+});
+
+test("Launch never retries a lost delete or accepts negative journal acknowledgements",async()=>{
+  for(const phase of ["unknown","bind","sight","claim"]){
+    const f=launchFixture();
+    f.broker.removeBound=async id=>{
+      f.removed.push(id);
+      throw Object.assign(Error("lost"),{code:"outcome_unknown"});
+    };
+    await assert.rejects(f.adapter().retire({...guard,bind:async()=>phase!=="bind",
+      sight:async()=>phase!=="sight",claim:async()=>phase!=="claim"}));
+    assert.equal(f.removed.length,phase==="unknown"?1:0);
+  }
+});
+
+test("recoverable metadata cannot replace a missing or mismatched Launch response",async()=>{
+  for(const reply of [null,{accepted:false,id:"new"},{accepted:true,id:"other"}]){
+    const f=launchFixture();
+    const remove=f.broker.removeBound;
+    f.broker.removeBound=async id=>{await remove(id);return reply;};
+    await assert.rejects(f.adapter().retire(guard),/unconfirmed_neon_retirement/);
+    assert.equal(f.removed.length,1);
+  }
 });

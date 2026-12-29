@@ -30,6 +30,10 @@ const gateFor=(m=manifest,patch={})=>{
   const scope=verifyManifest(signedManifest(m),trust);
   return envelope("unstandard-outer-gate-v1",{version:1,manifestHash:scope.manifestHash,run:m.run,
     observedAt:"2026-12-25T01:59:00.000Z",expiresAt:"2026-12-25T02:05:00.000Z",executorId,
+    arm:envelope("unstandard-outer-arm-v1",{provider:"render",workspace:m.workspace,project:m.project,
+      environment:m.environment,region:m.region,run:m.run,suffix:m.suffix,revision:m.revision,
+      startedAt:m.startedAt,deadline:m.deadline,executorId:patch.executorId??executorId,
+      armedAt:"2026-12-24T23:59:59.000Z",scheduleDigest:"d".repeat(64)},observer),
     seenIds:[...m.services.map(s=>s.id),...(m.disk?[m.disk.id]:[])],
     evidence:Object.fromEntries(["allDescendantAbsence","ledgerArchive","roleWithdrawal","innerKeyWithdrawal",
       "schedulerQuiescence","providerSighting","outsideFence","billingReconciliation"].map(k=>[k,"c".repeat(64)])),...patch},observer);
@@ -265,4 +269,28 @@ test("report deadline crossings during remote deletion, CAS denial or final abse
     }
     assert.equal((await r.step()).breached,true,phase);
   }
+});
+
+test("outside execution requires the independent pre-arm before inventory or CAS",async()=>{
+  const r=runStep(fixture());
+  const old={...r.options.gateEnvelope.payload};
+  delete old.arm;
+  r.options.gateEnvelope=envelope("unstandard-outer-gate-v1",old,observer);
+  await assert.rejects(r.step(),/outer_gate_invalid/);
+  assert.equal(r.claimed.size,0);
+});
+
+test("pre-arm cannot be swapped, backfilled at launch, or consumed after cutoff",async()=>{
+  const arm=gateFor().payload.arm;
+  for(const change of [{provider:"fake"},{run:"other"},{executorId:"outside-wrong-executor"},
+    {armedAt:start},{scheduleDigest:null},{deadline:start}]){
+    const altered=envelope("unstandard-outer-arm-v1",{...arm.payload,...change},observer);
+    const r=runStep(fixture(),{gateEnvelope:gateFor(manifest,{arm:altered})});
+    await assert.rejects(r.step(),/outer_arm_invalid/);
+    assert.equal(r.claimed.size,0);
+  }
+  const r=runStep(fixture(),{clock:()=>Date.parse(deadline),gateEnvelope:gateFor(manifest,{
+    observedAt:"2026-12-25T23:59:55.000Z",expiresAt:"2026-12-26T00:00:05.000Z"})});
+  await assert.rejects(r.step(),/outer_arm_invalid/);
+  assert.equal(r.deletes.length,0);
 });

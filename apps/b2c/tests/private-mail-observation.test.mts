@@ -98,3 +98,13 @@ test("observer refuses a Gmail payload beyond the IDs-only contract",async()=>{
   for(const extra of [{body:"unexpected"},{messages:[]},{nextPageToken:"more"}])
     await assert.rejects(run(page(),{...found,...extra}),rejection);
 });
+
+test("malformed observer clocks and invalid RFC dot atoms never query Gmail",async()=>{
+  for(const [now,id] of [[NaN,record.message_id],[start+2000,"<a..b@example.test>"],
+      [start+2000,"<a@-invalid.test>"]] as const){
+    let calls=0;
+    await assert.rejects(observePrivateMailDelivery(scope,async()=>page([{...record,message_id:id}]),
+      async()=>{calls++;return found;},now),rejection);
+    assert.equal(calls,0);
+  }
+});

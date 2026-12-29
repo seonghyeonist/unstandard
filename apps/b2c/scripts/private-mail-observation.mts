@@ -33,7 +33,7 @@ export async function observePrivateMailDelivery(scope: Scope, listMetadata: () 
     const {providerReceiptId, inbox, start, end} = structuredClone(scope);
     if (typeof providerReceiptId !== "string" || providerReceiptId.length !== 36 || !uuid.test(providerReceiptId) ||
         !privateGmailInbox(inbox) ||
-        !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start <= 0 ||
+        !Number.isSafeInteger(now) || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start <= 0 ||
         start >= end || end - start > 15 * 60_000 || start > now) return invalid();
     const page = await listMetadata();
     // A partial page cannot be treated as complete. Rehearsal account should
@@ -65,6 +65,10 @@ export async function observePrivateMailDelivery(scope: Scope, listMetadata: () 
     }
     const match = rfcId.exec(row.message_id);
     if (!match) return invalid();
+    const [local,domain] = match[1].split("@");
+    if (local.split(".").some(atom => !atom) ||
+        domain.split(".").some(label => label.length > 63 || label.startsWith("-") || label.endsWith("-")))
+      return invalid();
     // Never derive the RFC ID from the provider receipt UUID or return the
     // provider response. Search only the approved Gmail inbox, metadata IDs.
     const result = await searchGmailIds({

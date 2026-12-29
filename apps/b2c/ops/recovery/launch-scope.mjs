@@ -33,7 +33,7 @@ export function launchAdapter(job,broker,baseline,clock) {
   return Object.freeze({async retire(guard) {
     let pinned=target, stamp=created;
     // Pin the first observation even across the lost-create re-read before CAS.
-    let first, sighted=false;
+    let first, sighted=false, acknowledged=false;
     async function inventory() {
       const auth=structuredClone(await inspect());
       if (auth.org!==org || auth.identity!==actor || auth.role!==role ||
@@ -68,11 +68,11 @@ export function launchAdapter(job,broker,baseline,clock) {
       return {active:view.active.includes(p)?[p]:[],recoverable:view.recoverable.includes(p)?[p]:[],complete:true};
     }
     const result=await expireNeon({org,run,start,createBy:start+300000,due:start+72000000},{
-      org,run,inventory,
+      org,run,inventory,singleAttempt:true,
       async bindOnce(_,id) {
         if (pinned===null) {
           await inventory();
-          await guard.bind(id,new Date(first.time));
+          if(await guard.bind(id,new Date(first.time))!==true)throw Error("launch_binding_unconfirmed");
           pinned=id;
           stamp=first.time;
         }
@@ -83,13 +83,19 @@ export function launchAdapter(job,broker,baseline,clock) {
         if (!p || p.id!==id || pinned!==id)throw Error("lost_neon_lease");
         // The broker must commit the fenced sighting before returning.
         // control.sql deliberately refuses Neon arm/sight for now.
-        await guard.sight(id);
+        if(await guard.sight(id)!==true)throw Error("launch_sighting_unconfirmed");
+        // Durable unique (provider, org, id), independent of fence changes.
+        // Only a confirmed synchronous COMMIT grants a single attempt.
+        if(await guard.claim(Object.freeze({provider:"neon",org,id,createdAt:p.created_at,
+          run:rid,scope,proof,fence,lineage}))!==true)throw Error("launch_claim_unconfirmed");
         if(await guard.held(id)!==true)throw Error("lost_neon_lease");
         sighted=true;
-        await remove(id);
+        // Unknown replies allow inventory reconciliation only, never reissue.
+        const reply=await remove(id);
+        acknowledged=reply?.accepted===true&&reply.id===id;
       },
     },clock);
-    if (result.state!=="recoverable" || await guard.held(pinned)!==true)
+    if (!acknowledged || result.state!=="recoverable" || await guard.held(pinned)!==true)
       throw Error("unconfirmed_neon_retirement");
     return createHash("sha256").update(JSON.stringify([rid,fence,scope,proof,actor,observer,creator,
       role,lineage,org,[...protectedIds].sort(),stamp,result])).digest("hex");

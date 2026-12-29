@@ -17,7 +17,8 @@ const evidenceFields=["allDescendantAbsence","ledgerArchive","roleWithdrawal","i
 const ordered=["cron","gateway","disk","database"];
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const invalid=(code)=>{throw Error(code);};
-const iso=s=>typeof s==="string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z$/.test(s) && Number.isFinite(Date.parse(s));
+const iso=s=>typeof s==="string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z$/.test(s) && Number.isFinite(Date.parse(s)) &&
+  new Date(Date.parse(s)).toISOString().slice(0,19)===s.slice(0,19);
 const time=s=>iso(s)?Date.parse(s):invalid("outer_time_invalid");
 const plain=o=>o && typeof o==="object" && Object.getPrototypeOf(o)===Object.prototype;
 const exact=(obj,keys)=>plain(obj)&&Object.keys(obj).length===keys.length&&keys.every(k=>Object.hasOwn(obj,k));
@@ -107,15 +108,25 @@ function targetList(m) {
 }
 function verifyGate(envelope,scope,now) {
   const g=signed(envelope,scope.observer,"unstandard-outer-gate-v1");
-  if(!exact(g,["version","manifestHash","run","observedAt","expiresAt","executorId","seenIds","evidence"])||
+  if(!exact(g,["version","manifestHash","run","observedAt","expiresAt","executorId","seenIds","evidence","arm"])||
       g.version!==1||g.manifestHash!==scope.manifestHash||g.run!==scope.manifest.run||
       typeof g.executorId!=="string"||!/^outside-[a-z0-9-]{8,64}$/.test(g.executorId)||
       !equalSet(g.seenIds,targetList(scope.manifest).map(x=>x.id))||
-      !exact(g.evidence,evidenceFields)||evidenceFields.some(k=>!sha.test(g.evidence[k])))
+      !exact(g.evidence,evidenceFields)||evidenceFields.some(k=>typeof g.evidence[k]!=="string"||!sha.test(g.evidence[k])))
     invalid("outer_gate_invalid");
   const seen=time(g.observedAt),expires=time(g.expiresAt);
   if(!Number.isSafeInteger(now)||targetList(scope.manifest).some(t=>seen<time(t.createdAt))||seen<time(scope.manifest.startedAt)||seen>now||expires<=now||expires-seen>FRESH)
     invalid("outer_gate_stale");
+  // The reservation predates provider IDs. The later observer signature binds
+  // this receipt to the exact manifest, sightings and executor, not just a run.
+  const arm=signed(g.arm,scope.observer,"unstandard-outer-arm-v1");
+  const fields=["workspace","project","environment","region","run","suffix","revision","startedAt","deadline"];
+  if(!exact(arm,[...fields,"provider","executorId","armedAt","scheduleDigest"])||
+      arm.provider!=="render"||arm.executorId!==g.executorId||
+      fields.some(k=>arm[k]!==scope.manifest[k])||
+      typeof arm.scheduleDigest!=="string"||!sha.test(arm.scheduleDigest)||
+      time(arm.armedAt)>=time(arm.startedAt)||now>=time(arm.deadline))
+    invalid("outer_arm_invalid");
   return {gate:g,gateHash:hash(g)};
 }
 const getListRows=(rows,field)=> {
