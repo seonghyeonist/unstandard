@@ -7,7 +7,7 @@ const pin={app:randomUUID(),workflow:randomUUID(),versionId:randomUUID(),version
 const secret="fixture-only-signature-secret-123456";
 const vendor=randomUUID(),session=randomUUID(),now=Math.floor(Date.now()/1000);
 const event={application_id:pin.app,environment:"sandbox",event_id:randomUUID(),session_id:session,
-  status:"Approved",timestamp:now,webhook_type:"status.updated",vendor_data:vendor,
+  status:"Approved",timestamp:now,created_at:now,webhook_type:"status.updated",vendor_data:vendor,
   workflow_id:pin.workflow,workflow_version:1};
 const sign=(text:string)=>createHmac("sha256",secret).update(text).digest("hex");
 test("Didit v3 binds authenticated dispatch time, app and workflow to the full payload",()=>{
@@ -15,7 +15,7 @@ test("Didit v3 binds authenticated dispatch time, app and workflow to the full p
   const body=JSON.stringify(event,Object.keys(event).sort());
   const headers={"x-signature-v2":sign(body),"x-timestamp":String(now)};
   assert.equal(provider.verify(Buffer.from(JSON.stringify(event,null,2)),headers).session,session);
-  for(const patch of [{environment:"live"},{timestamp:now-301},{workflow_version:2},{application_id:randomUUID()}]){
+  for(const patch of [{environment:"live"},{created_at:undefined},{created_at:now+1},{created_at:1.5},{timestamp:now-301},{workflow_version:2},{application_id:randomUUID()}]){
     const payload=JSON.stringify({...event,...patch});
     assert.throws(()=>provider.verify(Buffer.from(payload),{"x-signature":sign(payload),"x-timestamp":String(patch.timestamp??now)}));
   }

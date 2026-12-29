@@ -49,13 +49,14 @@ export function diditSandbox(config:Pin,secret:string,key:string,transport:typeo
         const payload=object(JSON.parse(new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(raw)));
         const time=headers["x-timestamp"],v2=headers["x-signature-v2"],signature=v2??headers["x-signature"];
         if(typeof signature!=="string"||!/^[a-f0-9]{64}$/i.test(signature)||typeof time!=="string"||
-          !/^[0-9]{10}$/.test(time)||payload.timestamp!==Number(time)||Math.abs(Math.floor(Date.now()/1000)-Number(time))>300)deny();
+          !/^[0-9]{10}$/.test(time)||payload.timestamp!==Number(time)||typeof payload.created_at!=="number"||
+          !Number.isSafeInteger(payload.created_at)||payload.created_at<0||payload.created_at>Number(time)||Math.abs(Math.floor(Date.now()/1000)-Number(time))>300)deny();
         const mac=createHmac("sha256",secret).update(v2?canonical(payload):raw).digest();
         if(!timingSafeEqual(mac,Buffer.from(signature,"hex"))||!matches(payload)||payload.application_id!==pin.app||
           payload.environment!=="sandbox"||payload.business_session_id!==undefined||payload.session_kind==="business"||
           !["status.updated","data.updated"].includes(String(payload.webhook_type))||typeof payload.webhook_type!=="string"||
           !uuid(payload.session_id)||!uuid(payload.event_id)||!uuid(payload.vendor_data)||typeof payload.status!=="string")deny();
-        return {event:payload.event_id,session:payload.session_id,operation:payload.vendor_data,status:payload.status};
+        return {event:payload.event_id,session:payload.session_id,operation:payload.vendor_data,status:payload.status,createdAt:payload.created_at};
       }catch{deny();}
     },
     async approved(session:string,operation:string){

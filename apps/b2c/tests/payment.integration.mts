@@ -1329,6 +1329,9 @@ test("Didit sandbox: atomic budget, provider retry, signed admission and indepen
   const hook="synthetic-only-raw-signature-secret";
   const sessionsByOp=new Map<string,string>();
   let lose=true,lookups=0;
+  let thirdLookupStarted!:()=>void,finishThirdLookup!:()=>void;
+  const thirdLookup=new Promise<void>(resolve=>{thirdLookupStarted=resolve;});
+  const thirdRelease=new Promise<void>(resolve=>{finishThirdLookup=resolve;});
   const provider=diditSandbox(pin,hook,"offline-test-key",async (input,init)=>{
     const url=String(input);
     if(init?.method==="POST"){
@@ -1344,6 +1347,7 @@ test("Didit sandbox: atomic budget, provider retry, signed admission and indepen
     lookups++;
     const pair=[...sessionsByOp].find(([,id])=>url==="https://verification.didit.me/v3/session/"+id+"/decision/?include=events");
     assert.ok(pair);
+    if(lookups===3){thirdLookupStarted();await thirdRelease;}
     const node=(node_id:string)=>[{node_id,status:"Approved",warnings:[]}];
     return Response.json({session_id:pair[1],vendor_data:pair[0],environment:"sandbox",workflow_id:pin.workflow,
       workflow_version:1,workflow_version_id:pin.versionId,status:"Approved",activity_reviews:[],blocklisted:false,
@@ -1356,21 +1360,24 @@ test("Didit sandbox: atomic budget, provider retry, signed admission and indepen
   assert.equal((await buy()).status,403);
   await assert.rejects(gate.start("buyer",proof,key),/age_start_unavailable/);
   assert.equal(sessionsByOp.size,0);
-  await pool.query("insert into b2c.didit_budget(remaining_cents,deadline) values(60,now()+interval '1 hour')");
+  await pool.query("insert into b2c.didit_budget(remaining_cents,deadline) values(90,now()+interval '1 hour')");
   await assert.rejects(gate.start("buyer",proof,key),/age_start_unavailable/);
   const links=await Promise.all([gate.start("buyer",proof,key),gate.start("buyer",proof,key)]);
   assert.equal(links[0],links[1]);
   assert.equal(sessionsByOp.size,1);
-  const notify=async(index:number)=>{
+  const createdAt=Math.floor(Date.now()/1000)-2;
+  const notify=async(index:number,status="Approved",created_at=createdAt)=>{
     const [vendor_data,session_id]=[...sessionsByOp][index];
     const timestamp=Math.floor(Date.now()/1000);
-    const raw=JSON.stringify({event_id:randomUUID(),application_id:pin.app,environment:"sandbox",timestamp,
-      status:"Approved",workflow_id:pin.workflow,workflow_version:1,webhook_type:"status.updated",vendor_data,session_id});
+    const raw=JSON.stringify({event_id:randomUUID(),application_id:pin.app,environment:"sandbox",timestamp,created_at,
+      status,workflow_id:pin.workflow,workflow_version:1,webhook_type:"status.updated",vendor_data,session_id});
     const didit={"x-timestamp":String(timestamp),"x-signature":createHmac("sha256",hook).update(raw).digest("hex")};
     const post=()=>api.call("/webhooks/didit",undefined,{raw,didit});
     assert.deepEqual((await Promise.all([post(),post()])).map(r=>r.status),[200,200]);
   };
   await notify(0);
+  await notify(0,"In Progress",createdAt-1);
+  await notify(0,"Declined",createdAt-1);
   assert.equal(lookups,1);
   assert.equal((await api.call("/orders",{sku,locale:"ko"},{cookie,key:randomUUID()})).status,403);
   const {orderId,transactionId}=await api.order(cookie,key);
@@ -1394,6 +1401,14 @@ test("Didit sandbox: atomic budget, provider retry, signed admission and indepen
   const joined=await Promise.all([claim(partner),claim(partner)]);
   assert.deepEqual(joined.map(r=>r.status).sort(),[200,404]);
   assert.equal(lookups,2);
+  const thirdCookie=await api.browser(),thirdProof=digestToken(thirdCookie.split("=")[1]),thirdKey=randomUUID();
+  await gate.start("buyer",thirdProof,thirdKey);
+  const pending=notify(2);
+  await thirdLookup;
+  try{await notify(2,"In Progress",createdAt);}finally{finishThirdLookup();}
+  await pending;
+  assert.equal((await api.call("/orders",{sku,locale:"ko"},{cookie:thirdCookie,key:thirdKey})).status,403);
+  assert.equal(lookups,3);
   assert.equal((await pool.query("select remaining_cents from b2c.didit_budget")).rows[0].remaining_cents,0);
   assert.equal((await pool.query("select count(*)::int as n from b2c.didit_attempt where state='used'")).rows[0].n,2);
   await pool.query("drop table b2c.didit_event,b2c.didit_attempt,b2c.didit_budget");

@@ -64,21 +64,28 @@ export function ageAdmission(db:Database,provider:DiditSandbox){
     }
     let event;
     try{event=provider.verify(Buffer.concat(chunks),req.headers);}catch{return 401;}
-    const {event:id,session,operation,status}=event;
+    const {event:id,session,operation,status,createdAt}=event;
     // Invalidate any previous grant before external lookup. An older concurrent
     // lookup may only complete its own pending event.
     const result=await db.transaction(async tx=>{
-      const row=await tx.execute(sql`select state from b2c.didit_attempt where scope=${scope}
+      const row=await tx.execute(sql`select state,last_event_created_at,last_event_status from b2c.didit_attempt where scope=${scope}
         and operation=${operation} and session_id=${session} and expires>clock_timestamp() for update`);
       if(row.rowCount!==1)return 403;
       if(["used","denied"].includes(String(row.rows[0].state)))return 200;
       const seen=await tx.execute(sql`insert into b2c.didit_event(event_id,operation)
         values(${id},${operation}) on conflict do nothing returning event_id`);
       if(!seen.rowCount)return 200;
+      const previous=row.rows[0];
+      // Dispatch timestamps change on retries. Only the signed creation timestamp
+      // orders provider events. Conflicting statuses in one second are ambiguous.
+      if(previous.last_event_created_at!==null&&Number(previous.last_event_created_at)>createdAt)return 200;
+      const ambiguous=previous.last_event_created_at!==null&&Number(previous.last_event_created_at)===createdAt&&
+        previous.last_event_status!==status;
       const waiting=status==="In Progress"||status==="Not Started";
-      const state=status==="Approved"||waiting?"waiting":"denied";
-      await tx.execute(sql`update b2c.didit_attempt set state=${state},pending_event=${id} where operation=${operation}`);
-      return status==="Approved"?0:200;
+      const state=ambiguous?"denied":status==="Approved"||waiting?"waiting":"denied";
+      await tx.execute(sql`update b2c.didit_attempt set state=${state},pending_event=${id},
+        last_event_created_at=${createdAt},last_event_status=${status} where operation=${operation}`);
+      return !ambiguous&&status==="Approved"?0:200;
     });
     if(result)return result;
     let valid=false;

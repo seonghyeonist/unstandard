@@ -13,6 +13,8 @@ CREATE TABLE b2c.didit_attempt (
   binding text UNIQUE NOT NULL CHECK(binding ~ '^[0-9a-f]{64}$'),
   session_id uuid UNIQUE,
   pending_event uuid,
+  last_event_created_at bigint CHECK(last_event_created_at >= 0),
+  last_event_status text,
   state text NOT NULL DEFAULT 'reserved' CHECK(state IN ('reserved','waiting','approved','denied','used')),
   expires timestamptz NOT NULL
 );
