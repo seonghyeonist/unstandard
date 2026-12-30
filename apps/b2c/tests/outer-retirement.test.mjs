@@ -475,3 +475,124 @@ test("registry transport cannot send DELETE after journal claim COMMIT loss",asy
     readKey:"fixture-read",registryDeleteKey:"registry-write"}),/outer_journal_unconfirmed/);
   assert.equal(writes.length,0);assert.equal(journal.calls.at(-1).sql,"COMMIT");
 });
+
+// The real support evidence postdates the historical V42 fixtures. Translate
+// their timestamps into a distinct future synthetic run without changing IDs.
+const shiftDate=s=>s.replaceAll("2026-12-24","2026-12-30").replaceAll("2026-12-25","2026-12-31").replaceAll("2026-12-26","2027-01-01");
+const shiftObject=o=>JSON.parse(shiftDate(JSON.stringify(o)));
+const v43Now=Date.parse(shiftDate(new Date(now).toISOString()));
+const v43Manifest=shiftObject(manifest);
+const v43Scope=verifyManifest(signedManifest(v43Manifest),trust);
+const v43Gate=envelope("unstandard-outer-gate-v1",{
+  ...shiftObject(gateFor().payload),manifestHash:v43Scope.manifestHash,
+  arm:envelope("unstandard-outer-arm-v1",shiftObject(gateFor().payload.arm.payload),observer)
+},observer);
+const v43Release=envelope("unstandard-outer-registry-release-v1",{
+  ...shiftObject(releaseFor().payload),manifestHash:v43Scope.manifestHash,
+  outerGateHash:createHash("sha256").update(canonical(v43Gate.payload)).digest("hex")
+},observer);
+const attestationFor=(patch={},key=observer)=>envelope("unstandard-outer-build-source-na-v1",{
+  version:1,workspace:OUTER_WORKSPACE,manifestHash:v43Scope.manifestHash,run:manifest.run,executorId,
+  status:"feature-disabled-no-linked-or-standalone",
+  supportCheckedAt:"2026-12-30T19:49:00Z",
+  supportEvidenceHash:"a826a5eb2a0b5f3998723e43eba8f16c6681d6aff26d92b377ffba9fc71f7599",
+  featureObservationHash:"b".repeat(64),observedAt:"2026-12-31T01:59:00Z",
+  expiresAt:"2026-12-31T02:05:00Z",...patch
+},key);
+const buildDenied=()=>Response.json({code:"insufficient_token_scope",
+  message:"Your API key lacks required permissions. This endpoint requires at least the following scopes: buildsources.read."},{status:403});
+function v43Fixture({buildResponse=buildDenied,otherResponse}={}){
+  const f=fixture();
+  const provider=outerReadAdapter(v43Scope,"dummy-only",async(raw,opts)=>{
+    const u=new URL(raw);
+    if(u.pathname==="/v1/build-sources")return buildResponse(u);
+    if(otherResponse){const response=otherResponse(u);if(response)return response;}
+    const res=await f.read(raw,opts);
+    return res.status===200?Response.json(shiftObject(await res.json())):res;
+  });
+  return {...f,provider};
+}
+const v43Step=(f,patch={})=>runStep(f,{manifestEnvelope:signedManifest(v43Manifest),
+  gateEnvelope:structuredClone(v43Gate),clock:()=>v43Now,
+  buildSourceAttestationEnvelope:attestationFor(),...patch});
+test("exact missing scope plus fresh independently signed provider N/A is distinct from listed absence",async()=>{
+  const f=v43Fixture();
+  const r=v43Step(f);
+  const result=await r.step();
+  assert.equal(result.buildSources.state,"not-applicable");
+  assert.match(result.buildSources.attestationHash,/^[a-f0-9]{64}$/);
+  assert.equal(result.action.role,"cron");
+  assert.equal(result.finalProof,false);
+  const live=v43Fixture({buildResponse:()=>Response.json([])});
+  const listed=await v43Step(live).step();
+  assert.deepEqual(listed.buildSources,{state:"listed-empty"});
+});
+test("exact 403 without the specific valid proof never reaches durable claim",async()=>{
+  for(const proof of [undefined,attestationFor({},planner),attestationFor({workspace:"tea-other"}),
+    attestationFor({run:"wrong"}),attestationFor({manifestHash:"1".repeat(64)}),
+    attestationFor({executorId:"outside-other-executor"}),attestationFor({status:"empty"}),
+    attestationFor({featureObservationHash:""}),attestationFor({supportEvidenceHash:"2".repeat(64)}),
+    attestationFor({observedAt:"2026-12-31T02:01:00Z"}),attestationFor({expiresAt:"2026-12-31T01:59:59Z"}),
+    attestationFor({expiresAt:"2026-12-31T03:00:00Z"})]){
+    const r=v43Step(v43Fixture(),{buildSourceAttestationEnvelope:proof});
+    await assert.rejects(r.step(),/outer_/);
+    assert.equal(r.claimed.size,0);assert.equal(r.deletes.length,0);
+  }
+});
+test("a build source now visible, generic denial, wrong scope or later-page denial is not N/A",async()=>{
+  for(const buildResponse of [
+    u=>u.searchParams.has("cursor")?Response.json([]):Response.json([{buildSource:{id:"bld-source"},cursor:"page1"}]),
+    ()=>new Response(null,{status:403}),
+    ()=>Response.json({code:"insufficient_token_scope",message:"requires services.read"},{status:403}),
+    ()=>new Response(null,{status:401}),
+    u=>u.searchParams.has("cursor")?buildDenied():Response.json([{buildSource:{id:"bld-source"},cursor:"page1"}])
+  ]) {
+    const r=v43Step(v43Fixture({buildResponse}));
+    await assert.rejects(r.step(),/outer_/);
+    assert.equal(r.claimed.size,0);assert.equal(r.deletes.length,0);
+  }
+});
+test("build-source N/A cannot excuse an unrelated inventory denial",async()=>{
+  const r=v43Step(v43Fixture({otherResponse:u=>u.pathname==="/v1/postgres"?buildDenied():null}));
+  await assert.rejects(r.step(),/outer_provider_read_unconfirmed/);
+  assert.equal(r.claimed.size,0);assert.equal(r.deletes.length,0);
+});
+test("attestation swapped or expired after CAS consumes attempt without provider write",async()=>{
+  const r=v43Step(v43Fixture());
+  r.guard.claim=async()=>{
+    Object.assign(r.options.buildSourceAttestationEnvelope,attestationFor({featureObservationHash:"c".repeat(64)}));return true;
+  };
+  await assert.rejects(r.step(),/outer_inventory_changed|outer_build_source_attestation_changed/);
+  assert.equal(r.deletes.length,0);
+  let t=v43Now;
+  const r2=v43Step(v43Fixture(),{clock:()=>t,buildSourceAttestationEnvelope:attestationFor({expiresAt:"2026-12-31T02:00:05Z"})});
+  r2.guard.claim=async()=>{t+=6000;return true;};
+  await assert.rejects(r2.step(),/outer_build_source_attestation_stale/);
+  assert.equal(r2.deletes.length,0);
+});
+test("registry authorization uses same fresh N/A proof and still requires service/disk absence",async()=>{
+  const f=v43Fixture();clearServiceDisk(f);
+  let writes=0;
+  const opts=v43Step(f,{registryReleaseEnvelope:v43Release,deleteExact:async()=>{writes++;f.clearRegistry();}});
+  const result=await outerRegistryRetirementStep(opts.options);
+  assert.equal(result.buildSources.state,"not-applicable");
+  assert.equal(result.finalProof,false);assert.equal(writes,1);
+  const blocked=v43Step(v43Fixture(),{registryReleaseEnvelope:v43Release});
+  await assert.rejects(outerRegistryRetirementStep(blocked.options),/outer_registry_service_disk_present/);
+  assert.equal(blocked.claimed.size,0);
+});
+test("real executor passes independent N/A evidence through to strict preflight",async ctx=>{
+  const {retireOne}=await import("../ops/recovery/outer-executor.mjs");
+  const f=v43Fixture(),writes=[];
+  ctx.mock.method(Date,"now",()=>v43Now);mockJournal(ctx);
+  ctx.mock.method(globalThis,"fetch",async(raw,opts)=>{
+    if(opts.method==="GET"){
+      if(new URL(raw).pathname==="/v1/build-sources")return buildDenied();
+      const res=await f.read(raw,opts);return res.status===200?Response.json(shiftObject(await res.json())):res;
+    }
+    writes.push(raw);return new Response(null,{status:204});
+  });
+  const r=await retireOne({...v43Step(f).options,journalTrust,journalCredentials,readKey:"fixture-read",deleteKey:"fixture-write"});
+  assert.equal(r.buildSources.state,"not-applicable");
+  assert.deepEqual(writes,["https://api.render.com/v1/services/"+services[0].id]);
+});

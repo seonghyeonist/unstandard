@@ -6,6 +6,12 @@ export const OUTER_WORKSPACE="tea-dcm80n61egvs73dgg64g";
 const PROJECT="prj-dcn0ubcipgvc73au2rmg";
 const EXPECTED_ENV="evm-dcn0ubcipgvc73au2rn0";
 const REGION="ohio", DAY=86400000, RESERVATION=300000, FRESH=600000;
+// Human platform support confirmed absence and disabled creation for this exact
+// workspace. Pin only the normalized response digest, not the private email.
+const BUILD_SOURCE_SUPPORT_HASH="a826a5eb2a0b5f3998723e43eba8f16c6681d6aff26d92b377ffba9fc71f7599";
+const BUILD_SOURCE_CHECKED_AT="2026-12-30T19:49:00Z", BUILD_SOURCE_SUPPORT_MAX_AGE=7*DAY;
+const BUILD_SOURCE_SCOPE_MESSAGE="Your API key lacks required permissions. This endpoint requires at least the following scopes: buildsources.read.";
+class BuildSourceScopeUnavailable extends Error {}
 const sha=/^[a-f0-9]{64}$/, revision=/^[a-f0-9]{40}$/;
 const uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const ids={cron:/^crn-[a-z0-9]{20}$/,gateway:/^srv-[a-z0-9]{20}$/,database:/^srv-[a-z0-9]{20}$/,disk:/^dsk-[a-z0-9]{20}$/};
@@ -129,6 +135,28 @@ function verifyGate(envelope,scope,now) {
     invalid("outer_arm_invalid");
   return {gate:g,gateHash:hash(g)};
 }
+// The support observation is not timeless and 403 never proves absence.
+// Independent observer must freshly inspect feature availability and attest
+// exact run/manifest/executor. A signature binds the evidence digest, not truth.
+function verifyBuildSourceAttestation(envelope,scope,executorId,now) {
+  if(envelope===undefined) return null;
+  const a=signed(envelope,scope.observer,"unstandard-outer-build-source-na-v1");
+  const fields=["version","workspace","manifestHash","run","executorId","status",
+    "supportCheckedAt","supportEvidenceHash","featureObservationHash","observedAt","expiresAt"];
+  if(!exact(a,fields)||a.version!==1||a.workspace!==OUTER_WORKSPACE||
+      a.workspace!==scope.manifest.workspace||a.manifestHash!==scope.manifestHash||
+      a.run!==scope.manifest.run||a.executorId!==executorId||
+      typeof executorId!=="string"||!/^outside-[a-z0-9-]{8,64}$/.test(executorId)||
+      a.status!=="feature-disabled-no-linked-or-standalone"||
+      a.supportCheckedAt!==BUILD_SOURCE_CHECKED_AT||a.supportEvidenceHash!==BUILD_SOURCE_SUPPORT_HASH||
+      typeof a.featureObservationHash!=="string"||!sha.test(a.featureObservationHash))
+    invalid("outer_build_source_attestation_invalid");
+  const checked=time(a.supportCheckedAt),seen=time(a.observedAt),expires=time(a.expiresAt);
+  if(!Number.isSafeInteger(now)||seen<checked||seen>now||expires<=now||expires-seen>FRESH||
+      expires>time(scope.manifest.deadline)||expires-checked>BUILD_SOURCE_SUPPORT_MAX_AGE)
+    invalid("outer_build_source_attestation_stale");
+  return hash(a);
+}
 // A short page is not proof of completeness. Require a terminal empty page
 // for cursor endpoints, even when the first page contains only one row.
 // Cap work well above the tiny expected synthetic inventory; ambiguity fails closed.
@@ -159,10 +187,16 @@ export function outerReadAdapter(scope,key,request=fetch) {
   const url="https://api.render.com/v1/";
   const params=new URLSearchParams({ownerId:OUTER_WORKSPACE,limit:"100"});
   const serviceParams=new URLSearchParams(params);serviceParams.set("includePreviews","true");
-  async function call(path,absence=false) {
+  async function call(path,absence=false,firstBuildSourcePage=false) {
     const res=await request(url+path,{method:"GET",redirect:"error",headers:{authorization:"Bearer "+key,accept:"application/json"},
       signal:AbortSignal.timeout(7000)});
     if(absence&&(res.status===404||res.status===410)) return null;
+    if(firstBuildSourcePage&&res.status===403) {
+      let denied;
+      try {denied=await res.json();} catch {/* unclassified denial remains fail-closed */}
+      if(plain(denied)&&denied.code==="insufficient_token_scope"&&denied.message===BUILD_SOURCE_SCOPE_MESSAGE)
+        throw new BuildSourceScopeUnavailable("outer_build_source_scope_unavailable");
+    }
     if(res.status!==200) invalid("outer_provider_read_unconfirmed");
     const data=await res.json();
     // Only the explicit 404/410 branch may produce the absence sentinel.
@@ -173,7 +207,7 @@ export function outerReadAdapter(scope,key,request=fetch) {
     const query=new URLSearchParams(p);
     const result=[], cursors=new Set(), ids=new Set();
     for(let page=0;page<pageLimit;page++) {
-      const rows=await call(path+"?"+query);
+      const rows=await call(path+"?"+query,false,path==="build-sources"&&page===0);
       if(!Array.isArray(rows)||rows.length>=rowLimit||result.length+rows.length>=rowLimit)
         invalid("outer_inventory_incomplete");
       if(rows.length===0) return result;
@@ -227,8 +261,11 @@ const checkRegistry=(item,target)=>{
   if(!item||item.id!==target.id||item.name!==target.name||item.registry!==target.registry||
       item.updatedAt!==target.updatedAt) invalid("outer_registry_identity_mismatch");
 };
-export async function inspectOuter(scope,provider,requireSuspension=false) {
+export async function inspectOuter(scope,provider,requireSuspension=false,
+  {buildSourceAttestationEnvelope,executorId,clock=Date.now}={}) {
   const m=scope.manifest;
+  const proof=()=>buildSourceAttestationEnvelope===undefined?null:verifyBuildSourceAttestation(buildSourceAttestationEnvelope,scope,executorId,clock());
+  const initialProof=proof();
   const owner=await provider.owner(), project=await provider.project(), environment=await provider.environment();
   const projects=list(await provider.projects());
   if(owner?.id!==OUTER_WORKSPACE||owner?.name!=="unstandard-synthetic-control"||
@@ -238,8 +275,17 @@ export async function inspectOuter(scope,provider,requireSuspension=false) {
       environment?.id!==EXPECTED_ENV||environment.name!=="synthetic"||environment.projectId!==PROJECT||
       !equalSet(environment.databasesIds,[])||!equalSet(environment.redisIds,[])||!equalSet(environment.envGroupIds,[]))
     invalid("outer_provider_scope_mismatch");
-  for(const fn of ["managedPostgres","keyValue","workflows","blueprints","envGroups","buildSources","dedicatedIps"])
+  for(const fn of ["managedPostgres","keyValue","workflows","blueprints","envGroups","dedicatedIps"])
     if(list(await provider[fn]()).length) invalid("outer_unexpected_workspace_asset");
+  let buildSources={state:"listed-empty"};
+  try {
+    if(list(await provider.buildSources()).length) invalid("outer_unexpected_workspace_asset");
+  } catch(error) {
+    if(!(error instanceof BuildSourceScopeUnavailable)) throw error;
+    if(initialProof===null) invalid("outer_provider_read_unconfirmed");
+    if(proof()!==initialProof) invalid("outer_build_source_attestation_changed");
+    buildSources={state:"not-applicable",attestationHash:initialProof};
+  }
   const services=list(await provider.services()), disks=list(await provider.disks()), registry=list(await provider.registry());
   if(!equalSet(environment.serviceIds,services.map(s=>s?.id))) invalid("outer_inventory_disagreement");
   if(services.some(s=>!m.services.some(t=>t.id===s?.id))||
@@ -272,12 +318,13 @@ export async function inspectOuter(scope,provider,requireSuspension=false) {
     else if(detail!==null) invalid("outer_registry_disagreement");
     registryState.push({id:t.id,state:found.length?"present":"missing-external-proof-required"});
   }
-  return {manifestHash:scope.manifestHash,targets,registry:registryState};
+  if(proof()!==initialProof) invalid("outer_build_source_attestation_changed");
+  return {manifestHash:scope.manifestHash,buildSources,targets,registry:registryState};
 }
 // A future external executor supplies durable CAS and a provider-approved
 // exact action function. This module deliberately contains no network DELETE.
 // A controller, public CI job, or local file cannot satisfy those contracts.
-export async function outerRetirementStep({manifestEnvelope,gateEnvelope,trust,provider,guard,deleteExact,executorId,clock=Date.now,wait=sleep}) {
+export async function outerRetirementStep({manifestEnvelope,gateEnvelope,buildSourceAttestationEnvelope,trust,provider,guard,deleteExact,executorId,clock=Date.now,wait=sleep}) {
   const scope=verifyManifest(manifestEnvelope,trust);
   let previous=0;
   const currentTime=()=>{
@@ -287,20 +334,25 @@ export async function outerRetirementStep({manifestEnvelope,gateEnvelope,trust,p
     return value;
   };
   const checked=verifyGate(gateEnvelope,scope,currentTime());
+  const buildProof=()=>buildSourceAttestationEnvelope===undefined?null:verifyBuildSourceAttestation(buildSourceAttestationEnvelope,scope,executorId,currentTime());
+  const buildSourceProof=buildProof();
+  const inspect=()=>inspectOuter(scope,provider,true,{buildSourceAttestationEnvelope,executorId,clock:currentTime});
   function recheck(){
     if(verifyGate(gateEnvelope,scope,currentTime()).gateHash!==checked.gateHash) invalid("outer_gate_changed");
+    if(buildProof()!==buildSourceProof)
+      invalid("outer_build_source_attestation_changed");
   }
   if(executorId!==checked.gate.executorId||typeof guard?.claim!=="function"||
       typeof guard?.markAbsent!=="function"||typeof deleteExact!=="function") invalid("outer_executor_unarmed");
-  const first=await inspectOuter(scope,provider,true);
+  const first=await inspect();
   await wait(1500);
-  const second=await inspectOuter(scope,provider,true);
+  const second=await inspect();
   if(hash(first)!==hash(second)) invalid("outer_inventory_changed");
   const still=verifyGate(gateEnvelope,scope,currentTime());
   if(still.gateHash!==checked.gateHash) invalid("outer_gate_changed");
   const deadline=time(scope.manifest.deadline);
   const result={manifestHash:scope.manifestHash,
-    registry:second.registry,verifiedAbsent:[],finalProof:false};
+    registry:second.registry,buildSources:second.buildSources,verifiedAbsent:[],finalProof:false};
   // A remote write or its acknowledgement can cross the deadline after
   // inventory. Report late reconciliation even if a claim was already spent.
   const finish=action=>({...result,action,breached:currentTime()>=deadline});
@@ -318,7 +370,7 @@ export async function outerRetirementStep({manifestEnvelope,gateEnvelope,trust,p
     // Durable CAS reserves exactly this deletion before any external write.
     // An uncertain acknowledgement or loss burns the attempt; no blind retry.
     if(await guard.claim(action)!==true) return finish({role:t.role,id:t.id,state:"already-reserved-no-retry"});
-    const final=await inspectOuter(scope,provider,true);
+    const final=await inspect();
     recheck();
     if(hash(final)!==hash(second)) invalid("outer_inventory_changed_after_claim");
     let state="delete-unconfirmed";
@@ -359,7 +411,7 @@ function verifyRegistryRelease(envelope,scope,outer,now) {
 // can run only after the independent observer has verified all service/disk
 // absence, the original creation receipt and upstream-key withdrawal. It uses
 // the same full inventory/read fail-closed policy (including build sources).
-export async function outerRegistryRetirementStep({manifestEnvelope,gateEnvelope,registryReleaseEnvelope,
+export async function outerRegistryRetirementStep({manifestEnvelope,gateEnvelope,registryReleaseEnvelope,buildSourceAttestationEnvelope,
   trust,provider,guard,deleteExact,executorId,clock=Date.now,wait=sleep}) {
   const scope=verifyManifest(manifestEnvelope,trust);
   let previous=0;
@@ -374,11 +426,16 @@ export async function outerRegistryRetirementStep({manifestEnvelope,gateEnvelope
     return verifyRegistryRelease(registryReleaseEnvelope,scope,outer,t);
   };
   const release=check();
+  const buildProof=()=>buildSourceAttestationEnvelope===undefined?null:verifyBuildSourceAttestation(buildSourceAttestationEnvelope,scope,executorId,now());
+  const buildSourceProof=buildProof();
   if(typeof guard?.claim!=="function"||typeof guard?.markAbsent!=="function"||typeof deleteExact!=="function")
     invalid("outer_executor_unarmed");
-  const recheck=()=>{if(check().releaseHash!==release.releaseHash) invalid("outer_registry_release_changed");};
+  const recheck=()=>{
+    if(check().releaseHash!==release.releaseHash) invalid("outer_registry_release_changed");
+    if(buildProof()!==buildSourceProof) invalid("outer_build_source_attestation_changed");
+  };
   const inspect=async()=>{
-    const result=await inspectOuter(scope,provider,true);
+    const result=await inspectOuter(scope,provider,true,{buildSourceAttestationEnvelope,executorId,clock:now});
     if(result.targets.some(t=>t.state!=="missing-unconfirmed")) invalid("outer_registry_service_disk_present");
     if(!result.registry.some(t=>t.id===release.target.id)) invalid("outer_registry_release_target_mismatch");
     return result;
@@ -387,7 +444,7 @@ export async function outerRegistryRetirementStep({manifestEnvelope,gateEnvelope
   recheck();
   if(hash(first)!==hash(second)) invalid("outer_inventory_changed");
   const id=release.target.id;
-  const result={manifestHash:scope.manifestHash,registryId:id,finalProof:false};
+  const result={manifestHash:scope.manifestHash,registryId:id,buildSources:second.buildSources,finalProof:false};
   const finish=state=>({...result,state,breached:now()>=time(scope.manifest.deadline)});
   if(second.registry.find(t=>t.id===id).state==="missing-external-proof-required") {
     if(await guard.markAbsent(scope.manifestHash,id,hash([first,second,release.releaseHash]))!==true)

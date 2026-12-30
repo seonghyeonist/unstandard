@@ -28,3 +28,5 @@ Official Resend OAuth 2.1 supports PKCE with `emails:send` as Sending Access equ
 ## Local test only
 
 `node --test tests/private-resend-shell.test.mjs` (Linux util-linux `script` for fake PTY) creates a temporary fake child and dummy values, no network. It tests exact operator receipt markers, hidden input, suppression of even intentionally echoed dummy values, fourteen fail-closed preflight cases, and early fixture failure without a receipt prompt or success claim. These tests establish local plumbing only, not the provider's terminal capture or real mail.
+
+V43 update (2026-12-31): Resend support explicitly confirmed domain-restricted emails:send OAuth and grant-wide revocation. See [OAuth preflight preparation](resend-oauth-preflight.md). The static-key wrapper is intentionally unchanged; do not use an OAuth token here before the separate access-only private handoff and actual provider proofs are reviewed. The official grant list includes revoked rows, requiring exact revoked_at rather than a missing row.
