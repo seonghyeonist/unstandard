@@ -11,7 +11,7 @@ Only the already-created synthetic workspace `tea-dcm80n61egvs73dgg64g`, project
 [OpenAPI spec](https://api-docs.render.com/openapi/render-public-api-1.json) defines:
 - service list/detail with ownerId, environmentId, id, name, type, createdAt, serviceDetails.region/runtime and imagePath. Only exact image-backed reserved bootstrap services can be eligible.
 - disk list/detail with id/name/mountPath/sizeGB/createdAt and serviceId (no workspace field in object). Require workspace-filtered list plus the exact, still-attached synthetic DB service observed in matching independent inventory; never delete an orphan/ambiguous disk. Disk delete is destructive, so first export ledger evidence, revoke and terminate control roles, quiesce all services from outside, observe exact suspended service status, then delete only the bound disposable disk while its parent identity is still present. [Disk deletion](https://api-docs.render.com/reference/delete-disk).
-- registry credential list is a bare array; credential detail has id/name/username/registry/updatedAt, **not ownerId or createdAt**. Even if the exact name/ID/updatedAt appears through the workspace filter, that does not independently prove original owner or creation attestation. No automated registry credential delete in this module; use independently authenticated provider/registry observations and exact owner-scoped revocation. Human support confirms insufficient DELETE authority can return **404 instead of 403**, in-use credential returns 400, success returns 204. A 404 alone is never proof of absence; first establish that no service uses the credential, then independently verify exact scoped list/detail and upstream-key withdrawal. A 204 is only an action receipt, not final proof.
+- registry credential list is a bare array; credential detail has id/name/username/registry/updatedAt, **not ownerId or createdAt**. Even if the exact name/ID/updatedAt appears through the workspace filter, that does not independently prove original owner or creation attestation. No registry deletion is authorized by the service/disk phase or manifest alone. The separate V42 registry release phase below requires independent provenance, exact owner-scoped revocation and durable CAS. Human support confirms insufficient DELETE authority can return **404 instead of 403**, in-use credential returns 400, success returns 204. A 404 alone is never proof of absence; first establish that no service uses the credential, then independently verify exact scoped list/detail and upstream-key withdrawal. A 204 is only an action receipt, not final proof.
 - Environment detail has projectId, serviceIds, databasesIds, redisIds, envGroupIds. Compare complete workspace service list (includePreviews=true) with exact environment serviceIds rather than hiding unexpected assets with environment-only filters. For each unexpected/unsupported inventory (including managed PG, Key Value, workflows, blueprints, env groups, build sources and dedicated IPs) the adapter stops, never assumes empty on a denied endpoint. The cursor endpoints must reach a terminal empty page even after a short page; up to eight pages and fewer than 100 unique resources are allowed. Missing/repeated cursors, duplicate IDs, malformed entries, and cap exhaustion fail closed. Dedicated IP list is documented as unpaginated. Registry credentials are a separate, documented-by-human-support exception (2026-12-30): GET /v1/registrycredentials?ownerId=tea-dcm80n61egvs73dgg64g&limit=100 returns an unwrapped array with no cursor. Fewer than 100 entries constitutes the full list; count ≥100, duplicate or malformed IDs fail closed. Do not name-filter the workspace inventory, even though the endpoint supports name filtering: that would hide unrelated credentials. Do not invent cursor from credential ID. See [Render pagination](https://api-docs.render.com/reference/pagination) and [registry list](https://api-docs.render.com/reference/list-registry-credentials). Raw no-access/429/5xx/timeout/404 disagreement is unconfirmed. Use provider-authorized fallback dashboard read only when necessary; do not weaken API gate absent independently justified implementation and proof.
 
 ## External executor and independent evidence, before any bootstrap POST
@@ -78,3 +78,73 @@ The executor now accepts `journalTrust` with exactly `host, port, database, user
 Before any provider action, perform a verified journal transaction. Each claim and observation uses its own checked-out client with an initially idle transaction state, BEGIN, fixed SET LOCAL search_path TO pg_catalog, session checks, one exact INSERT, COMMIT, and confirmed idle state. This binds the evidence and the INSERT to the same backend even with transaction routing; no enclosing transaction or Pool.query is accepted for actual execution. A lost acknowledgement never returns CAS=true. The connection is discarded rather than recycled. Use independently provisioned read-only observer evidence, and verify outside scheduling, cost, registry cleanup and exact provider operations separately. The existing PG17 loopback test exercises shared raw INSERT statements and uniqueness only; mocked test fixtures establish fail-closed code behavior, not live authenticated PostgreSQL or provider P0 PASS.
 
 References: https://node-postgres.com/features/ssl (connection string TLS options can override the supplied SSL object), https://node-postgres.com/apis/client (transaction status), https://www.postgresql.org/docs/17/monitoring-stats.html (pg_stat_ssl).
+
+## V42 registry-specific outside retirement — code/fixture only, NOT ARMED
+
+V40 verified the real Render registry credential scope (POST 200, GET 200,
+DELETE 204, independent list/detail absence and key revoke 401). V41 verified
+an actual isolated metadata reader, but `GET /v1/build-sources` returned HTTP
+403 `insufficient_token_scope` requiring `buildsources.read`. The permission
+group is not offered in this workspace's key UI; support follow-up is pending.
+Do not treat an unavailable feature or denied endpoint as an empty inventory.
+V42 supplies the missing exact registry phase while preserving that strict gate.
+No live provider operation, permission expansion, paid resource or deployment
+is authorized by this change.
+
+After all bootstrap services and disks have verified absence, invoke
+`retireRegistryOne` from a separately authorized outside runner, with the
+ordinary pinned read key and a distinct, short-lived registry cleanup key.
+It does NOT run inside `retireOne` or the service/disk step.
+The normal signed manifest and fresh independent outer gate/arm are still
+mandatory. In addition, the independent observer must sign the following
+exact payload with the same pinned observer key, purpose
+`unstandard-outer-registry-release-v1\n` followed by canonical JSON:
+
+- `version: 1`, `manifestHash`, `outerGateHash` (SHA-256 of canonical outer
+  gate payload), `run`, `executorId`.
+- `target`: the exact manifest credential's id/name/registry/updatedAt.
+  Only provider-shaped `rgc-` plus 20 lowercase alphanumeric characters
+  is write-eligible. The manifest's broader metadata ID grammar alone is
+  never deletion authority.
+- `reservedAt` within the run, `creationObservedAt` at or after updatedAt,
+  each within the same original five-minute reservation window. The
+  independent observer must verify actual successful POST receipt,
+  exact workspace, reserved name, ID, pre-create full inventory and
+  authenticated independent sighting. updatedAt alone is NOT creation proof.
+- `observedAt` after creation and the outer gate sighting, `expiresAt`
+  within 10 minutes and not past deadline.
+- `preCreateInventoryHash`, `creationReceiptHash`, `upstreamWithdrawalHash`,
+  `serviceDiskAbsenceHash` are lowercase SHA-256 digests of independently
+  checked original receipts, kept outside Render. Verify upstream registry
+  token expiry/revocation and actual service/disk absence before signing.
+  A digest or signature alone does not prove provider receipt truth.
+
+The service/disk stage must not consume the registry claim. The separate
+registry stage reads the complete scoped inventory twice, requires every
+service/disk absent (including the previously signed sighting and all
+unsupported/extra inventory checks), checks the exact registry record,
+commits a one-time CAS keyed by the actual registry ID, then rereads the
+complete inventory and stable signed release immediately before sending
+only `DELETE /v1/registrycredentials/<exact rgc ID>`. 204 is provisional.
+404, 400, timeout and lost responses consume the claim and MUST NOT be
+blindly retried. A later fresh read/release may persist list/detail absence
+only, never report final proof. If a credential is present after a consumed
+attempt, escalate for independent reconciliation. Do not delete arbitrary
+credentials, update member/webhook/log settings, or broaden scopes.
+
+For a newly installed dedicated journal, `outer-claims.sql` now accepts
+`rgc` IDs in addition to the already permitted service/cron/disk IDs. The
+same unique target key and exact durable transaction are used. An existing
+V20–V41 journal with the old constraint is not automatically migrated;
+an attempted rgc INSERT fails closed. Do not alias a registry ID to a
+service ID or alter a live journal without reviewing, preserving and
+testing the migration in isolation. The disposable PG17 test verifies the
+actual new constraint, competing pools, duplicate denial across gate
+rotation and absence observation, not real provider deletion.
+
+No automatic registry deletion is activated in existing resources. After
+V41 scope resolution, the actual independent executor/observer, schedule,
+cost cap, fixture provenance, scoped keys, full read and retirement
+receipts still require real integration evidence; `finalProof:false`
+remains mandatory. P0-B/P0-C and operational/commercial readiness are not
+closed by code or mock tests.

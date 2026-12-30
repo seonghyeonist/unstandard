@@ -93,6 +93,15 @@ try {
   for(const g of guards)assert.equal(await g.markAbsent(action.manifestHash,action.id,"f".repeat(64)),true);
   for(const table of ["claims","observations"])
     assert.equal((await a.query("SELECT count(*) FROM outer_guard."+table)).rows[0].count,"1");
+  // The new registry phase uses the actual provider rgc namespace; never
+  // alias registry IDs as service IDs to work around a legacy constraint.
+  const registry={...action,id:"rgc-"+"b".repeat(20)};
+  assert.deepEqual((await Promise.all(guards.map(g=>g.claim(registry)))).sort(),[false,true]);
+  assert.equal(await fresh.claim({...registry,gateHash:"e".repeat(64)}),false);
+  for(const g of guards)assert.equal(await g.markAbsent(registry.manifestHash,registry.id,"a".repeat(64)),true);
+  await assert.rejects(fresh.claim({...registry,id:"rgc-wrong"}),err=>err?.code==="23514");
+  for(const table of ["claims","observations"])
+    assert.equal((await a.query("SELECT count(*) FROM outer_guard."+table)).rows[0].count,"2");
 } finally {
   try {if(writerClient)await writerClient.end();}
   finally {

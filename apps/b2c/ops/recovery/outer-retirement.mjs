@@ -327,3 +327,79 @@ export async function outerRetirementStep({manifestEnvelope,gateEnvelope,trust,p
   }
   return finish(null); // All scoped service/disk list/detail absent, unrelated provider proof still outstanding.
 }
+
+// A registry credential is not a service/disk. It has no ownerId or createdAt
+// in the Render response, and the service-write key cannot necessarily remove
+// it. Only a separate, fresh observer release can bind the missing provenance
+// and authorize the exact action. The observer must verify the receipt originals
+// independently; signatures over hashes do not establish their truth.
+const registryId=/^rgc-[a-z0-9]{20}$/;
+function verifyRegistryRelease(envelope,scope,outer,now) {
+  const r=signed(envelope,scope.observer,"unstandard-outer-registry-release-v1");
+  const fields=["version","manifestHash","outerGateHash","run","executorId","target","reservedAt",
+    "creationObservedAt","observedAt","expiresAt","preCreateInventoryHash","creationReceiptHash",
+    "upstreamWithdrawalHash","serviceDiskAbsenceHash"];
+  if(!exact(r,fields)||r.version!==1||r.manifestHash!==scope.manifestHash||r.outerGateHash!==outer.gateHash||
+      r.run!==scope.manifest.run||r.executorId!==outer.gate.executorId||
+      !exact(r.target,["id","name","registry","updatedAt"])||!registryId.test(r.target.id??"")||
+      [r.preCreateInventoryHash,r.creationReceiptHash,r.upstreamWithdrawalHash,r.serviceDiskAbsenceHash]
+        .some(x=>typeof x!=="string"||!sha.test(x))) invalid("outer_registry_release_invalid");
+  const target=scope.manifest.registryCredentials.find(t=>t.id===r.target.id);
+  if(!target||canonical(target)!==canonical(r.target)) invalid("outer_registry_release_target_mismatch");
+  const reserved=time(r.reservedAt),updated=time(target.updatedAt),creationSeen=time(r.creationObservedAt),
+    observed=time(r.observedAt),expires=time(r.expiresAt),deadline=time(scope.manifest.deadline);
+  if(reserved<time(scope.manifest.startedAt)||updated<reserved||updated>=reserved+RESERVATION||
+      creationSeen<updated||creationSeen>=reserved+RESERVATION||observed<creationSeen||
+      observed<time(outer.gate.observedAt)||observed>now||expires<=now||expires-observed>FRESH||expires>deadline)
+    invalid("outer_registry_release_stale");
+  return Object.freeze({target,releaseHash:hash(r)});
+}
+
+// Registry release is deliberately not wired into outerRetirementStep. It
+// can run only after the independent observer has verified all service/disk
+// absence, the original creation receipt and upstream-key withdrawal. It uses
+// the same full inventory/read fail-closed policy (including build sources).
+export async function outerRegistryRetirementStep({manifestEnvelope,gateEnvelope,registryReleaseEnvelope,
+  trust,provider,guard,deleteExact,executorId,clock=Date.now,wait=sleep}) {
+  const scope=verifyManifest(manifestEnvelope,trust);
+  let previous=0;
+  const now=()=>{
+    const value=clock();
+    if(!Number.isSafeInteger(value)||value<previous) invalid("outer_clock_invalid");
+    previous=value;return value;
+  };
+  const check=()=>{
+    const t=now(),outer=verifyGate(gateEnvelope,scope,t);
+    if(outer.gate.executorId!==executorId) invalid("outer_executor_unarmed");
+    return verifyRegistryRelease(registryReleaseEnvelope,scope,outer,t);
+  };
+  const release=check();
+  if(typeof guard?.claim!=="function"||typeof guard?.markAbsent!=="function"||typeof deleteExact!=="function")
+    invalid("outer_executor_unarmed");
+  const recheck=()=>{if(check().releaseHash!==release.releaseHash) invalid("outer_registry_release_changed");};
+  const inspect=async()=>{
+    const result=await inspectOuter(scope,provider,true);
+    if(result.targets.some(t=>t.state!=="missing-unconfirmed")) invalid("outer_registry_service_disk_present");
+    if(!result.registry.some(t=>t.id===release.target.id)) invalid("outer_registry_release_target_mismatch");
+    return result;
+  };
+  const first=await inspect();await wait(1500);const second=await inspect();
+  recheck();
+  if(hash(first)!==hash(second)) invalid("outer_inventory_changed");
+  const id=release.target.id;
+  const result={manifestHash:scope.manifestHash,registryId:id,finalProof:false};
+  const finish=state=>({...result,state,breached:now()>=time(scope.manifest.deadline)});
+  if(second.registry.find(t=>t.id===id).state==="missing-external-proof-required") {
+    if(await guard.markAbsent(scope.manifestHash,id,hash([first,second,release.releaseHash]))!==true)
+      invalid("outer_external_absence_not_persisted");
+    return finish("registry-absence-observed");
+  }
+  const action=Object.freeze({method:"DELETE",path:"registrycredentials/"+id,id,role:"registry",
+    manifestHash:scope.manifestHash,gateHash:release.releaseHash});
+  if(await guard.claim(action)!==true) return finish("already-reserved-no-retry");
+  const final=await inspect();recheck();
+  if(hash(final)!==hash(second)) invalid("outer_inventory_changed_after_claim");
+  let state="delete-unconfirmed";
+  try{await deleteExact(action);state="delete-requested-unconfirmed";}catch{/* no blind repeat */}
+  return finish(state);
+}

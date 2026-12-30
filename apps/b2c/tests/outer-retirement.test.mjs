@@ -2,14 +2,14 @@ import assert from "node:assert/strict";
 import {generateKeyPairSync,createHash,sign} from "node:crypto";
 import test from "node:test";
 import {journalCredentials,journalTrust,mockJournal} from "./outer-journal-fixture.mjs";
-import {canonical,OUTER_WORKSPACE,verifyManifest,outerReadAdapter,inspectOuter,outerRetirementStep} from "../ops/recovery/outer-retirement.mjs";
+import {canonical,OUTER_WORKSPACE,verifyManifest,outerReadAdapter,inspectOuter,outerRetirementStep,outerRegistryRetirementStep} from "../ops/recovery/outer-retirement.mjs";
 
 const start="2026-12-25T00:00:00.000Z", deadline="2026-12-26T00:00:00.000Z";
 const now=Date.parse("2026-12-25T02:00:00.000Z");
 const run="11111111-1111-4111-8111-111111111111", suffix=run.replaceAll("-","").slice(0,16);
 const project="prj-dcn0ubcipgvc73au2rmg", environment="evm-dcn0ubcipgvc73au2rn0", executorId="outside-synthetic-executor";
 const id=(prefix,c)=>prefix+"-"+c.repeat(20);
-const registry={id:"rcr-"+ "d".repeat(20),name:"unstandard-registry-"+suffix+"-pull",registry:"GITHUB",updatedAt:"2026-12-25T00:00:30.000Z"};
+const registry={id:"rgc-"+ "d".repeat(20),name:"unstandard-registry-"+suffix+"-pull",registry:"GITHUB",updatedAt:"2026-12-25T00:00:30.000Z"};
 const disk={role:"disk",id:id("dsk","4"),name:"control-ledger",serviceId:id("srv","3"),sizeGB:1,mountPath:"/var/lib/postgresql/data",
   reservedAt:start,createdAt:"2026-12-25T00:02:00.000Z"};
 const imagePath="ghcr.io/example/fixture@sha256:"+"b".repeat(64);
@@ -70,7 +70,7 @@ function fixture(){
   };
   const provider=outerReadAdapter(verifyManifest(signedManifest(),trust),"dummy-only",read);
   return {provider,read,records,calls,clearDisk:()=>{diskRecord=null;},renameDisk:()=>{diskRecord={...diskRecord,serviceId:id("srv","9")};},
-    clearRegistry:()=>{registryRecord=null;}};
+    clearRegistry:()=>{registryRecord=null;},changeRegistry:()=>{registryRecord={...registryRecord,updatedAt:"2026-12-25T00:00:45.000Z"};}};
 }
 function runStep(f,patch={}){
   const claimed=new Set(),absent=new Set(),deletes=[];
@@ -361,4 +361,117 @@ test("registry array cap, duplicate IDs, malformed entries and unknown credentia
   const r=runStep(f,{provider:providerFor([registry,{...registry,id:"rgc-"+"f".repeat(20)}])});
   await assert.rejects(r.step(),/outer_unexpected_workspace_asset/);
   assert.equal(r.claimed.size,0);assert.equal(r.deletes.length,0);
+});
+
+const releaseFor=(m=manifest,g=gateFor(m),patch={})=>envelope("unstandard-outer-registry-release-v1",{
+  version:1,manifestHash:verifyManifest(signedManifest(m),trust).manifestHash,
+  outerGateHash:createHash("sha256").update(canonical(g.payload)).digest("hex"),run:m.run,executorId,
+  target:m.registryCredentials[0],reservedAt:start,creationObservedAt:"2026-12-25T00:00:35.000Z",
+  observedAt:"2026-12-25T01:59:30.000Z",expiresAt:"2026-12-25T02:04:00.000Z",
+  preCreateInventoryHash:"1".repeat(64),creationReceiptHash:"2".repeat(64),
+  upstreamWithdrawalHash:"3".repeat(64),serviceDiskAbsenceHash:"4".repeat(64),...patch,
+},observer);
+function registryRun(f,patch={}){
+  const g=gateFor();const r=runStep(f,{gateEnvelope:g,registryReleaseEnvelope:releaseFor(manifest,g),...patch});
+  return {...r,step:()=>outerRegistryRetirementStep(r.options)};
+}
+function clearServiceDisk(f){f.records.clear();f.clearDisk();}
+
+test("separate registry release is required and exact durable claim precedes one DELETE and independent absence",async()=>{
+  const f=fixture();clearServiceDisk(f);
+  let attempted=0;
+  const r=registryRun(f,{deleteExact:async action=>{
+    assert.equal(action.method,"DELETE");assert.equal(action.role,"registry");
+    assert.equal(action.path,"registrycredentials/"+registry.id);
+    assert.ok(r.claimed.has(action.id));assert.ok(Object.isFrozen(action));
+    attempted++;f.clearRegistry();
+  }});
+  const first=await r.step();
+  assert.equal(first.state,"delete-requested-unconfirmed");assert.equal(first.finalProof,false);
+  assert.equal(attempted,1);assert.equal(r.absent.size,0);
+  const second=await r.step();
+  assert.equal(second.state,"registry-absence-observed");assert.equal(second.finalProof,false);
+  assert.equal(attempted,1);assert.deepEqual([...r.absent],[registry.id]);
+});
+
+test("registry release never acts while any bootstrap service or disk remains",async()=>{
+  const f=fixture();const r=registryRun(f);
+  await assert.rejects(r.step(),/outer_registry_service_disk_present/);
+  assert.equal(r.claimed.size,0);assert.equal(r.deletes.length,0);
+});
+
+test("missing Build sources read scope continues to block registry deletion",async()=>{
+  const f=fixture();clearServiceDisk(f);
+  const provider=outerReadAdapter(verifyManifest(signedManifest(),trust),"dummy-only",async(raw,options)=>
+    new URL(raw).pathname.endsWith("/build-sources")?new Response(null,{status:403}):f.read(raw,options));
+  const r=registryRun(f,{provider});
+  await assert.rejects(r.step(),/outer_provider_read_unconfirmed/);
+  assert.equal(r.claimed.size,0);assert.equal(r.deletes.length,0);
+});
+
+test("registry release demands exact signed provenance, current gate and creation window",async()=>{
+  const f=fixture();clearServiceDisk(f);const g=gateFor();
+  for(const patch of [
+    {registryReleaseEnvelope:undefined},
+    {registryReleaseEnvelope:envelope("unstandard-outer-registry-release-v1",releaseFor().payload,planner)},
+    {registryReleaseEnvelope:releaseFor(manifest,g,{upstreamWithdrawalHash:""})},
+    {registryReleaseEnvelope:releaseFor(manifest,g,{outerGateHash:"5".repeat(64)})},
+    {registryReleaseEnvelope:releaseFor(manifest,g,{target:{...registry,id:id("rgc","9")}})},
+    {registryReleaseEnvelope:releaseFor(manifest,g,{reservedAt:"2026-12-24T23:59:55.000Z"})},
+    {registryReleaseEnvelope:releaseFor(manifest,g,{creationObservedAt:"2026-12-25T00:06:00.000Z"})},
+    {registryReleaseEnvelope:releaseFor(manifest,g,{expiresAt:"2026-12-25T01:59:59.000Z"})},
+  ]){
+    const r=registryRun(f,patch);
+    await assert.rejects(r.step(),/outer_/);assert.equal(r.claimed.size,0);assert.equal(r.deletes.length,0);
+  }
+});
+
+test("registry 404 or ambiguous response never authorizes a second network DELETE",async()=>{
+  const f=fixture();clearServiceDisk(f);let attempted=0;
+  const r=registryRun(f,{deleteExact:async()=>{attempted++;throw Error("unexpected provider status 404");}});
+  assert.equal((await r.step()).state,"delete-unconfirmed");
+  assert.equal((await r.step()).state,"already-reserved-no-retry");assert.equal(attempted,1);
+});
+
+test("registry replacement or changed release after durable claim burns the attempt and blocks DELETE",async()=>{
+  const f=fixture();clearServiceDisk(f);
+  const r=registryRun(f);
+  r.guard.claim=async()=>{Object.assign(r.options.registryReleaseEnvelope,releaseFor(manifest,gateFor(),{creationReceiptHash:"6".repeat(64)}));return true;};
+  await assert.rejects(r.step(),/outer_registry_release_changed/);assert.equal(r.deletes.length,0);
+  const f2=fixture();clearServiceDisk(f2);const r2=registryRun(f2);
+  r2.guard.claim=async()=>{f2.changeRegistry();return true;};
+  await assert.rejects(r2.step(),/outer_registry_identity_mismatch/);assert.equal(r2.deletes.length,0);
+});
+
+
+test("registry transport uses separate exact write key only after real journal wrapper COMMIT",async ctx=>{
+  const {retireRegistryOne}=await import("../ops/recovery/outer-executor.mjs");
+  const f=fixture();clearServiceDisk(f);const writes=[];
+  ctx.mock.method(Date,"now",()=>now);
+  const journal=mockJournal(ctx);
+  ctx.mock.method(globalThis,"fetch",async(raw,opts)=>{
+    if(opts.method==="GET")return f.read(raw,opts);
+    assert.equal(journal.calls.at(-1).sql,"COMMIT");
+    writes.push([raw,opts.method,opts.redirect,opts.headers.authorization]);return new Response(null,{status:204});
+  });
+  const opts={...registryRun(f).options,journalTrust,journalCredentials,readKey:"fixture-read",registryDeleteKey:"registry-write"};
+  await assert.rejects(retireRegistryOne({...opts,registryDeleteKey:opts.readKey}),/preflight/);
+  await assert.rejects(retireRegistryOne({...opts,pool:{}}),/preflight/);
+  const result=await retireRegistryOne(opts);
+  assert.equal(result.state,"delete-requested-unconfirmed");assert.equal(result.finalProof,false);
+  assert.deepEqual(writes,[["https://api.render.com/v1/registrycredentials/"+registry.id,"DELETE","error","Bearer registry-write"]]);
+  assert.equal(journal.calls.filter(c=>c.sql.startsWith("INSERT INTO outer_guard.claims")).length,1);
+});
+test("registry transport cannot send DELETE after journal claim COMMIT loss",async ctx=>{
+  const {retireRegistryOne}=await import("../ops/recovery/outer-executor.mjs");
+  const f=fixture();clearServiceDisk(f);const writes=[];
+  ctx.mock.method(Date,"now",()=>now);
+  const journal=mockJournal(ctx,{lostCommitAfterInsert:true});
+  ctx.mock.method(globalThis,"fetch",async(raw,opts)=>{
+    if(opts.method==="GET")return f.read(raw,opts);
+    writes.push(raw);return new Response(null,{status:204});
+  });
+  await assert.rejects(retireRegistryOne({...registryRun(f).options,journalTrust,journalCredentials,
+    readKey:"fixture-read",registryDeleteKey:"registry-write"}),/outer_journal_unconfirmed/);
+  assert.equal(writes.length,0);assert.equal(journal.calls.at(-1).sql,"COMMIT");
 });
