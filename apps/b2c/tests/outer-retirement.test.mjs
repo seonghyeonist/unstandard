@@ -64,7 +64,7 @@ function fixture(){
     if(path==="projects") return response(wrap("project",[{id:project,owner:{id:OUTER_WORKSPACE}}]));
     if(path==="services"){assert.equal(url.searchParams.get("includePreviews"),"true");return response(wrap("service",[...records.values()]));}
     if(path==="disks")return response(wrap("disk",diskRecord?[diskRecord]:[]));
-    if(path==="registrycredentials")return response(registryRecord?[{...registryRecord,cursor:"cursor-"+registryRecord.id}]:[]);
+    if(path==="registrycredentials")return response(registryRecord?[{...registryRecord}]:[]);
     if(["postgres","key-value","workflows","blueprints","env-groups","build-sources","dedicated-ips"].includes(path))return response([]);
     throw Error("unexpected mock API");
   };
@@ -317,15 +317,48 @@ test("short cursor pages are traversed to terminal empty and cannot hide an unre
 });
 test("cursor repetition, absent cursor, duplicate IDs, and malformed short pages fail closed",async()=>{
   const scope=verifyManifest(signedManifest(),trust);
-  for(const scenario of ["repeat","missing","duplicate-id","malformed","registry-missing"]){
+  for(const scenario of ["repeat","missing","duplicate-id","malformed"]){
     const provider=outerReadAdapter(scope,"dummy-only",async(raw)=>{
       const cursor=new URL(raw).searchParams.get("cursor");
       if(scenario==="repeat")return Response.json([{project:{id:project},cursor:"same"}]);
       if(scenario==="missing")return Response.json([{project:{id:project}}]);
       if(scenario==="duplicate-id")return Response.json([{project:{id:project},cursor:cursor?"two":"one"}]);
-      if(scenario==="registry-missing")return Response.json([{...registry}]);
       return Response.json([{project:null,cursor:"one"}]);
     });
-    await assert.rejects(scenario==="registry-missing"?provider.registry():provider.projects(),/outer_inventory_incomplete|outer_inventory_invalid/);
+    await assert.rejects(provider.projects(),/outer_inventory_incomplete|outer_inventory_invalid/);
   }
+});
+
+
+test("registry credentials accept provider-confirmed raw array without cursor, with fixed owner and limit",async()=>{
+  const f=fixture(),scope=verifyManifest(signedManifest(),trust),calls=[];
+  const provider=outerReadAdapter(scope,"dummy-only",async(raw,opts)=>{
+    const url=new URL(raw);
+    if(url.pathname.endsWith("/registrycredentials")){
+      calls.push(url);
+      assert.equal(url.searchParams.get("ownerId"),OUTER_WORKSPACE);
+      assert.equal(url.searchParams.get("limit"),"100");
+      assert.equal(url.searchParams.has("cursor"),false);
+      assert.equal(url.searchParams.has("name"),false);
+      return Response.json([{...registry}]);
+    }
+    return f.read(raw,opts);
+  });
+  const r=await inspectOuter(scope,provider,true);
+  assert.equal(r.registry[0].state,"present");
+  assert.equal(calls.length,1);
+});
+test("registry array cap, duplicate IDs, malformed entries and unknown credentials fail closed",async()=>{
+  const f=fixture(),scope=verifyManifest(signedManifest(),trust);
+  const providerFor=items=>outerReadAdapter(scope,"dummy-only",async(raw,opts)=>
+    new URL(raw).pathname.endsWith("/registrycredentials")?Response.json(items):f.read(raw,opts));
+  const rows=Array.from({length:99},(_,i)=>({...registry,id:"rgc-"+String(i).padStart(20,"0")}));
+  assert.equal((await providerFor(rows).registry()).length,99);
+  await assert.rejects(providerFor([...rows,{...registry,id:"rgc-"+"9".repeat(20)}]).registry(),/outer_inventory_incomplete/);
+  for(const items of [[registry,registry],[null],[{...registry,id:""}],[{credential:registry}],[{...registry,id:"malformed id"}]]){
+    await assert.rejects(providerFor(items).registry(),/outer_inventory_invalid|outer_inventory_incomplete/);
+  }
+  const r=runStep(f,{provider:providerFor([registry,{...registry,id:"rgc-"+"f".repeat(20)}])});
+  await assert.rejects(r.step(),/outer_unexpected_workspace_asset/);
+  assert.equal(r.claimed.size,0);assert.equal(r.deletes.length,0);
 });

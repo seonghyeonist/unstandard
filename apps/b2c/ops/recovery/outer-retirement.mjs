@@ -138,6 +138,18 @@ function getUnpaginatedRows(rows) {
     invalid("outer_inventory_incomplete");
   return rows;
 }
+// Render support confirmed registrycredentials is the exception: one raw array,
+// no cursor, ownerId + limit=100, fewer than 100 is the full inventory.
+// Never narrow by name: an unrelated credential must remain visible to the gate.
+function getRegistryRows(rows) {
+  const items=getUnpaginatedRows(rows), seen=new Set();
+  for(const item of items) {
+    if(typeof item.id!=="string"||!/^[-a-zA-Z0-9]{8,80}$/.test(item.id)||seen.has(item.id))
+      invalid("outer_inventory_invalid");
+    seen.add(item.id);
+  }
+  return items;
+}
 // Read-only raw API; no generic method / delete endpoint is exposed.
 export function outerReadAdapter(scope,key,request=fetch) {
   if(scope?.manifest?.workspace!==OUTER_WORKSPACE||typeof key!=="string"||!key||process.env.NODE_TLS_REJECT_UNAUTHORIZED==="0") invalid("outer_read_key_required");
@@ -169,8 +181,6 @@ export function outerReadAdapter(scope,key,request=fetch) {
         const item=field?row?.[field]:row;
         if(!plain(row)||!plain(item)||typeof item.id!=="string"||!item.id||ids.has(item.id))
           invalid("outer_inventory_invalid");
-        // Registry credentials have a raw rather than wrapped shape in
-        // some responses. Missing continuation evidence is not absence.
         const cursor=row.cursor;
         if(typeof cursor!=="string"||!cursor.trim()||cursor.length>2048||cursors.has(cursor))
           invalid("outer_inventory_incomplete");
@@ -187,7 +197,7 @@ export function outerReadAdapter(scope,key,request=fetch) {
     projects:()=>lists("projects","project"),
     services:()=>lists("services","service",serviceParams),
     disks:()=>lists("disks","disk"),
-    registry:()=>lists("registrycredentials",null),
+    registry:async()=>getRegistryRows(await call("registrycredentials?"+params)),
     managedPostgres:()=>lists("postgres","postgres"),
     keyValue:()=>lists("key-value","keyValue"),
     workflows:()=>lists("workflows","workflow"),
