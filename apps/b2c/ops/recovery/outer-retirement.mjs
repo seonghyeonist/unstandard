@@ -129,10 +129,15 @@ function verifyGate(envelope,scope,now) {
     invalid("outer_arm_invalid");
   return {gate:g,gateHash:hash(g)};
 }
-const getListRows=(rows,field)=> {
-  if(!Array.isArray(rows)||rows.length>=100) invalid("outer_inventory_incomplete");
-  return rows.map(row=>field?row?.[field]:row);
-};
+// A short page is not proof of completeness. Require a terminal empty page
+// for cursor endpoints, even when the first page contains only one row.
+// Cap work well above the tiny expected synthetic inventory; ambiguity fails closed.
+const pageLimit=8, rowLimit=100;
+function getUnpaginatedRows(rows) {
+  if(!Array.isArray(rows)||rows.length>=rowLimit||rows.some(row=>!plain(row)))
+    invalid("outer_inventory_incomplete");
+  return rows;
+}
 // Read-only raw API; no generic method / delete endpoint is exposed.
 export function outerReadAdapter(scope,key,request=fetch) {
   if(scope?.manifest?.workspace!==OUTER_WORKSPACE||typeof key!=="string"||!key||process.env.NODE_TLS_REJECT_UNAUTHORIZED==="0") invalid("outer_read_key_required");
@@ -152,7 +157,29 @@ export function outerReadAdapter(scope,key,request=fetch) {
     if(absence&&!plain(data)) invalid("outer_provider_read_unconfirmed");
     return data;
   }
-  const lists=async(path,field,p=params)=>getListRows(await call(path+"?"+p),field);
+  async function lists(path,field,p=params) {
+    const query=new URLSearchParams(p);
+    const result=[], cursors=new Set(), ids=new Set();
+    for(let page=0;page<pageLimit;page++) {
+      const rows=await call(path+"?"+query);
+      if(!Array.isArray(rows)||rows.length>=rowLimit||result.length+rows.length>=rowLimit)
+        invalid("outer_inventory_incomplete");
+      if(rows.length===0) return result;
+      for(const row of rows) {
+        const item=field?row?.[field]:row;
+        if(!plain(row)||!plain(item)||typeof item.id!=="string"||!item.id||ids.has(item.id))
+          invalid("outer_inventory_invalid");
+        // Registry credentials have a raw rather than wrapped shape in
+        // some responses. Missing continuation evidence is not absence.
+        const cursor=row.cursor;
+        if(typeof cursor!=="string"||!cursor.trim()||cursor.length>2048||cursors.has(cursor))
+          invalid("outer_inventory_incomplete");
+        cursors.add(cursor);ids.add(item.id);result.push(item);
+      }
+      query.set("cursor",rows.at(-1).cursor);
+    }
+    invalid("outer_inventory_incomplete");
+  }
   return {
     owner:()=>call("owners/"+OUTER_WORKSPACE),
     project:()=>call("projects/"+PROJECT),
@@ -167,7 +194,7 @@ export function outerReadAdapter(scope,key,request=fetch) {
     blueprints:()=>lists("blueprints","blueprint"),
     envGroups:()=>lists("env-groups","envGroup"),
     buildSources:()=>lists("build-sources","buildSource"),
-    dedicatedIps:()=>lists("dedicated-ips",null,new URLSearchParams({ownerId:OUTER_WORKSPACE})),
+    dedicatedIps:async()=>getUnpaginatedRows(await call("dedicated-ips?"+new URLSearchParams({ownerId:OUTER_WORKSPACE}))),
     service:(id)=>{if(!allowedServices.has(id)||(!ids.cron.test(id)&&!ids.gateway.test(id))) invalid("outer_invalid_id");return call("services/"+id,true);},
     disk:(id)=>{if(id!==allowedDisk||!ids.disk.test(id)) invalid("outer_invalid_id");return call("disks/"+id,true);},
     registryDetail:(id)=>{if(!allowedRegistry.has(id)||!/^[-a-zA-Z0-9]{8,80}$/.test(id))invalid("outer_invalid_id");return call("registrycredentials/"+id,true);},

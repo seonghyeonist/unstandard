@@ -59,11 +59,12 @@ function fixture(){
     if(path==="disks/"+disk.id)return response(diskRecord);
     if(path==="registrycredentials/"+registry.id)return response(registryRecord);
     assert.equal(url.searchParams.get("ownerId"),OUTER_WORKSPACE);
-    const wrap=(field,items)=>items.map(item=>({[field]:item,cursor:"dummy-cursor"}));
+    const wrap=(field,items)=>items.map(item=>({[field]:item,cursor:"cursor-"+item.id}));
+    if(url.searchParams.has("cursor"))return response([]);
     if(path==="projects") return response(wrap("project",[{id:project,owner:{id:OUTER_WORKSPACE}}]));
     if(path==="services"){assert.equal(url.searchParams.get("includePreviews"),"true");return response(wrap("service",[...records.values()]));}
     if(path==="disks")return response(wrap("disk",diskRecord?[diskRecord]:[]));
-    if(path==="registrycredentials")return response(registryRecord?[registryRecord]:[]);
+    if(path==="registrycredentials")return response(registryRecord?[{...registryRecord,cursor:"cursor-"+registryRecord.id}]:[]);
     if(["postgres","key-value","workflows","blueprints","env-groups","build-sources","dedicated-ips"].includes(path))return response([]);
     throw Error("unexpected mock API");
   };
@@ -293,4 +294,38 @@ test("pre-arm cannot be swapped, backfilled at launch, or consumed after cutoff"
     observedAt:"2026-12-25T23:59:55.000Z",expiresAt:"2026-12-26T00:00:05.000Z"})});
   await assert.rejects(r.step(),/outer_arm_invalid/);
   assert.equal(r.deletes.length,0);
+});
+
+test("short cursor pages are traversed to terminal empty and cannot hide an unrelated project",async()=>{
+  const f=fixture(),scope=verifyManifest(signedManifest(),trust);
+  const calls=[];
+  const provider=outerReadAdapter(scope,"dummy-only",async(raw,opts)=>{
+    const url=new URL(raw);
+    if(url.pathname.endsWith("/projects")){
+      const cursor=url.searchParams.get("cursor");calls.push(cursor);
+      if(cursor===null)return Response.json([{project:{id:project,owner:{id:OUTER_WORKSPACE}},cursor:"page-one"}]);
+      if(cursor==="page-one")return Response.json([{project:{id:"prj-unexpected",owner:{id:OUTER_WORKSPACE}},cursor:"page-two"}]);
+      if(cursor==="page-two")return Response.json([]);
+    }
+    return f.read(raw,opts);
+  });
+  const r=runStep(f,{provider});
+  await assert.rejects(r.step(),/outer_provider_scope_mismatch/);
+  assert.deepEqual(calls,[null,"page-one","page-two"]);
+  assert.equal(r.claimed.size,0);
+  assert.equal(r.deletes.length,0);
+});
+test("cursor repetition, absent cursor, duplicate IDs, and malformed short pages fail closed",async()=>{
+  const scope=verifyManifest(signedManifest(),trust);
+  for(const scenario of ["repeat","missing","duplicate-id","malformed","registry-missing"]){
+    const provider=outerReadAdapter(scope,"dummy-only",async(raw)=>{
+      const cursor=new URL(raw).searchParams.get("cursor");
+      if(scenario==="repeat")return Response.json([{project:{id:project},cursor:"same"}]);
+      if(scenario==="missing")return Response.json([{project:{id:project}}]);
+      if(scenario==="duplicate-id")return Response.json([{project:{id:project},cursor:cursor?"two":"one"}]);
+      if(scenario==="registry-missing")return Response.json([{...registry}]);
+      return Response.json([{project:null,cursor:"one"}]);
+    });
+    await assert.rejects(scenario==="registry-missing"?provider.registry():provider.projects(),/outer_inventory_incomplete|outer_inventory_invalid/);
+  }
 });
