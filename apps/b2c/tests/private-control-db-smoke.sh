@@ -65,9 +65,18 @@ phase=pull_official_bases
 node_ref=$(resolve_official node:24.22.3-bookworm-slim node)
 pg_ref=$(resolve_official postgres:17-bookworm postgres)
 phase=build_image
-docker build --pull=false -f ops/recovery/PrivateControlDb.Dockerfile \
+# Reproduce the real remote EACCES: the source tree fetched by a private
+# external runner has umask 077. Build from a minimal 0600 context, never
+# depend on GitHub checkout's default 0644 mode.
+mkdir -p "$work/build/ops/recovery"
+for file in PrivateControlDb.Dockerfile private-control-db.mjs private-control-db.sh private-control-db.hba private-control-db-local.hba control.sql bind-outer-deadline.sql provision.sql revoke.sql; do
+  install -m 0600 "ops/recovery/$file" "$work/build/ops/recovery/$file"
+done
+docker build --pull=false -f "$work/build/ops/recovery/PrivateControlDb.Dockerfile" \
   --build-arg APPROVED_NODE="$node_ref" --build-arg APPROVED_PG17="$pg_ref" \
-  --build-arg RELEASE_SHA="$revision" -t "$image" .
+  --build-arg RELEASE_SHA="$revision" -t "$image" "$work/build"
+# The image must be readable as postgres while immutable source remains non-writable.
+docker run --rm --network none --user postgres --entrypoint sh "$image" -ec 'for f in private-control-db.mjs pg_hba.conf pg_hba.local.conf control.sql bind-outer-deadline.sql provision.sql revoke.sql; do test -r "/app/private-control-db/$f" && test ! -w "/app/private-control-db/$f"; done'
 
 phase=generate_dummy_certificates
 # Only local generated test credentials. The CA key is outside the secret

@@ -7,10 +7,13 @@ FROM ${APPROVED_PG17}
 USER root
 COPY --from=bootstrap_node /usr/local/bin/node /usr/local/bin/node
 WORKDIR /app/private-control-db
-COPY ops/recovery/private-control-db.mjs ops/recovery/private-control-db.sh ./
-COPY ops/recovery/private-control-db.hba ./pg_hba.conf
-COPY ops/recovery/private-control-db-local.hba ./pg_hba.local.conf
-COPY ops/recovery/control.sql ops/recovery/bind-outer-deadline.sql ops/recovery/provision.sql ops/recovery/revoke.sql ./
+# Build inputs can come from an intentionally private (umask 077) checkout.
+# Normalize only the immutable, non-secret source copied into the image.
+COPY --chmod=0444 ops/recovery/private-control-db.mjs ./
+COPY --chmod=0555 ops/recovery/private-control-db.sh ./
+COPY --chmod=0444 ops/recovery/private-control-db.hba ./pg_hba.conf
+COPY --chmod=0444 ops/recovery/private-control-db-local.hba ./pg_hba.local.conf
+COPY --chmod=0444 ops/recovery/control.sql ops/recovery/bind-outer-deadline.sql ops/recovery/provision.sql ops/recovery/revoke.sql ./
 ARG APPROVED_NODE
 ARG APPROVED_PG17
 ARG RELEASE_SHA
