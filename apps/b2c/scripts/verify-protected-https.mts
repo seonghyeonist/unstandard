@@ -84,7 +84,13 @@ async function verifyRecovery(origin: string) {
       // Preserve a known provider receipt even if later app assertions fail.
       console.info(JSON.stringify({revision, resendAccepted: 1, providerReceiptId}));
     } : undefined);
-    const onceOnly = privateMail ? oneRecoveryMail(email, adapter, reservePrivateMail!) : undefined;
+    // Re-check the independently signed OAuth deadline after the durable one-send
+    // claim. A stale hold must burn the attempt but never send or retry.
+    const guardedAdapter: typeof adapter = message => {
+      providerScope?.assertSendAllowed?.();
+      return adapter(message);
+    };
+    const onceOnly = privateMail ? oneRecoveryMail(email, guardedAdapter, reservePrivateMail!) : undefined;
     const sink = onceOnly?.sink ?? adapter;
     recoveryHandler = createAppHandler(repo, origin, {payment: createPaymentHandler(payment, origin), checkoutPaused: true});
     const call = (path: string, data?: object, cookie?: string, source = origin) =>

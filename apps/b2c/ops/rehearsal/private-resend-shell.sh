@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run only in the paid, independently reserved Render web service's provider Shell.
-# The owner types the temporary Sending Access key and actual Gmail receipt directly.
+# The owner types the temporary sending credential and actual Gmail receipt directly.
+# OAuth is distinct: only a signed independently held-access receipt is accepted by the fixture.
 set +x
 set -uo pipefail
 umask 077
@@ -17,7 +18,7 @@ fail() { printf '%s\n' "$1" >&2; exit 1; }
    ${B2C_PRIVATE_RECOVERY_CONFIRM:-} == single-recovery-email-to-approved-inbox &&
    ${B2C_PAYMENT_MODE:-} == sandbox &&
    ${B2C_TEST_MAIL_FROM:-} == rehearsal@unstandard.app &&
-   ${B2C_PRIVATE_RESEND_KEY_SCOPE:-} == verified-domain-sending-access &&
+   ${B2C_PRIVATE_RESEND_KEY_SCOPE:-} =~ ^(verified-domain-sending-access|verified-domain-oauth-emails-send)$ &&
    ${B2C_PRIVATE_RESEND_DOMAIN_ID:-} =~ ^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$ &&
    ${NODE_TLS_REJECT_UNAUTHORIZED:-} != 0 &&
    ${GITHUB_SHA:-} =~ ^[a-f0-9]{40}$ &&
@@ -32,7 +33,7 @@ expected_origin="https://unstandard-rehearsal-${B2C_PRIVATE_MAIL_RUN_ID//-/}.onr
 [[ ${B2C_TEST_INBOX:-} =~ ^[a-zA-Z0-9_+-]+(\.[a-zA-Z0-9_+-]+)*@[gG][mM][aA][iI][lL]\.[cC][oO][mM]$ &&
    ${#B2C_TEST_INBOX} -le 254 ]] || fail "private_mail_shell_preflight_failed"
 for name in $(compgen -e); do
-  case "$name" in B2C_LIVE_*|B2C_POLAR_*|B2C_CLOUDFLARED|B2C_PINGGY_FREE|B2C_LOCALHOST_RUN|B2C_LOCAL_MAIL_SINK)
+  case "$name" in B2C_*REFRESH_TOKEN*|B2C_*CLIENT_SECRET*|B2C_LIVE_*|B2C_POLAR_*|B2C_CLOUDFLARED|B2C_PINGGY_FREE|B2C_LOCALHOST_RUN|B2C_LOCAL_MAIL_SINK)
     fail "private_mail_forbidden_configuration";;
   esac
 done
@@ -59,11 +60,19 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 # Disable echo before emitting the prompt, not after it.
 stty -echo || fail "private_mail_tty_echo_disable_failed"
-printf '%s' 'Paste the temporary Resend Sending Access key (hidden), then Enter: ' >&2
+if [[ $B2C_PRIVATE_RESEND_KEY_SCOPE == verified-domain-oauth-emails-send ]]; then
+  printf '%s' 'Paste the independently held, temporary OAuth access token ONLY (hidden), then Enter: ' >&2
+else
+  printf '%s' 'Paste the temporary Resend Sending Access key (hidden), then Enter: ' >&2
+fi
 IFS= read -r -s -t 180 key || fail "private_mail_key_input_unavailable"
 stty "$tty_state" || fail "private_mail_tty_restore_failed"
 printf '\n' >&2
-[[ $key =~ ^re_[a-zA-Z0-9_-]{8,256}$ ]] || fail "private_mail_key_input_invalid"
+if [[ $B2C_PRIVATE_RESEND_KEY_SCOPE == verified-domain-oauth-emails-send ]]; then
+  [[ ${#key} -le 8192 && $key =~ ^[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+$ ]] || fail "private_mail_key_input_invalid"
+else
+  [[ $key =~ ^re_[a-zA-Z0-9_-]{8,256}$ ]] || fail "private_mail_key_input_invalid"
+fi
 # The key is not in the command line or in the service configuration. Only the
 # short-lived harness child gets it. Do not log raw child stdout/stderr.
 coproc MAIL_FIXTURE {
@@ -140,4 +149,4 @@ pid=
 [[ $status == 0 && $receipt_verified == 1 && $loopback_closed == 1 ]] ||
   fail "private_mail_fixture_failed_or_unconfirmed_do_not_retry"
 printf '%s\n' 'Actual receipt and same-card recovery verified; duplicate/replay rejected; expiry verified with fixture clock/local capture; loopback closed.'
-printf '%s\n' 'Do not retry. Independent provider key revocation and resource disposal still required.'
+printf '%s\n' 'Do not retry. Independent provider credential revocation and resource disposal still required.'
