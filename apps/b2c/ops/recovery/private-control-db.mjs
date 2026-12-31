@@ -13,31 +13,47 @@ const ready=".unstandard-control-ready";
 const revisionFile="/app/private-control-db/revision";
 const tlsDir="/run/control-db/tls";
 const hex=/^[a-f0-9]{64}$/;
-function requireOk(ok) { if(!ok) throw Error("private_control_db_unconfirmed"); }
+// Deliberately report only fixed failure categories, never runtime variable
+// names/values, filesystem paths, credential contents or provider exceptions.
+const failureCategories=new Set(["runtime_provider","runtime_type","runtime_service_name","runtime_service_id",
+  "runtime_public_url","runtime_git_commit","runtime_pull_preview","confirmation","workspace_environment","run_or_revision",
+  "revision_mismatch","deadline","forbidden_credential","bootstrap_activation_fields","activation_identity",
+  "bootstrap_secret_mount","command_shape","other"]);
+class GuardRejection extends Error {
+  constructor(category){super("private_control_db_unconfirmed");this.category=failureCategories.has(category)?category:"other";}
+}
+function requireOk(ok,category="other") { if(!ok) throw new GuardRejection(category); }
+export function safeFailureCategory(error) {
+  return error instanceof GuardRejection && failureCategories.has(error.category)?error.category:"other";
+}
 
 export function config(env,revision,now=Date.now()) {
   const phase=env.CONTROL_DB_PHASE, run=env.CONTROL_DB_RUN;
   const service=env.RENDER_SERVICE_ID;
   const expires=Date.parse(env.CONTROL_DB_DEADLINE??"");
   const serviceName="unstandard-control-db-"+run;
-  requireOk(env.RENDER==="true" && env.RENDER_SERVICE_TYPE==="pserv" &&
-    env.RENDER_SERVICE_NAME===serviceName && /^srv-[a-z0-9]+$/.test(service??"") &&
-    !env.RENDER_EXTERNAL_URL && !env.RENDER_EXTERNAL_HOSTNAME && !env.RENDER_GIT_COMMIT &&
-    env.IS_PULL_REQUEST!=="true" &&
-    env.CONTROL_DB_CONFIRM==="synthetic-control-db-v1" &&
-    env.CONTROL_DB_WORKSPACE===workspace && env.CONTROL_DB_ENVIRONMENT===environment &&
-    /^[a-f0-9]{8,32}$/.test(run??"") && /^[a-f0-9]{40}$/.test(revision) &&
-    env.CONTROL_DB_REVISION===revision && Number.isFinite(expires) &&
-    new Date(expires).toISOString()===env.CONTROL_DB_DEADLINE && expires>now && expires-now<=86400000 &&
-    !Object.keys(env).some(k=>/^(B2C_|NEON_|RESEND_|POLAR_|SYNTHETIC_RENDER_|RENDER_API_|POSTGRES_|PGPASSWORD$|PGHOST$|PGSERVICE$|PGOPTIONS$|PGUSER$|CONTROL_SIGNING_KEY$)/.test(k)));
+  requireOk(env.RENDER==="true","runtime_provider");
+  requireOk(env.RENDER_SERVICE_TYPE==="pserv","runtime_type");
+  requireOk(env.RENDER_SERVICE_NAME===serviceName,"runtime_service_name");
+  requireOk(/^srv-[a-z0-9]+$/.test(service??""),"runtime_service_id");
+  requireOk(!env.RENDER_EXTERNAL_URL && !env.RENDER_EXTERNAL_HOSTNAME,"runtime_public_url");
+  requireOk(!env.RENDER_GIT_COMMIT,"runtime_git_commit");
+  requireOk(env.IS_PULL_REQUEST!=="true","runtime_pull_preview");
+  requireOk(env.CONTROL_DB_CONFIRM==="synthetic-control-db-v1","confirmation");
+  requireOk(env.CONTROL_DB_WORKSPACE===workspace && env.CONTROL_DB_ENVIRONMENT===environment,"workspace_environment");
+  requireOk(/^[a-f0-9]{8,32}$/.test(run??"") && /^[a-f0-9]{40}$/.test(revision),"run_or_revision");
+  requireOk(env.CONTROL_DB_REVISION===revision,"revision_mismatch");
+  requireOk(Number.isFinite(expires) && new Date(expires).toISOString()===env.CONTROL_DB_DEADLINE &&
+    expires>now && expires-now<=86400000,"deadline");
+  requireOk(!Object.keys(env).some(k=>/^(B2C_|NEON_|RESEND_|POLAR_|SYNTHETIC_RENDER_|RENDER_API_|POSTGRES_|PGPASSWORD$|PGHOST$|PGSERVICE$|PGOPTIONS$|PGUSER$|CONTROL_SIGNING_KEY$)/.test(k)),"forbidden_credential");
   if(phase==="bootstrap") {
-    requireOk(!env.CONTROL_DB_EXPECT_SERVICE_ID && !env.CONTROL_DB_HOST && !env.CONTROL_DB_CA_SHA256);
+    requireOk(!env.CONTROL_DB_EXPECT_SERVICE_ID && !env.CONTROL_DB_HOST && !env.CONTROL_DB_CA_SHA256,"bootstrap_activation_fields");
     return {phase,expires,service,serviceName,run,revision};
   }
   const host=env.CONTROL_DB_HOST, caDigest=env.CONTROL_DB_CA_SHA256;
   requireOk(phase==="activate" && service===env.CONTROL_DB_EXPECT_SERVICE_ID &&
     typeof host==="string" && host.length<=63 && host.startsWith(serviceName+"-") &&
-    /^[a-z0-9]{4,12}$/.test(host.slice(serviceName.length+1)) && hex.test(caDigest??""));
+    /^[a-z0-9]{4,12}$/.test(host.slice(serviceName.length+1)) && hex.test(caDigest??""),"activation_identity");
   // The independently read-back manifest is the trust source; RENDER_* fields
   // are additional runtime guards, not proof of the provider workspace.
   const identity=JSON.stringify({workspace,environment,service,host,run,revision,caDigest,deadline:env.CONTROL_DB_DEADLINE})+"\n";
@@ -108,7 +124,7 @@ function tls(cfg) {
 function command(action,cfg) {
   if(action==="bootstrap") {
     requireOk(cfg.phase==="bootstrap" &&
-      !["control-db-ca.pem","control-db.crt","control-db.key"].some(n=>existsSync("/etc/secrets/"+n)));
+      !["control-db-ca.pem","control-db.crt","control-db.key"].some(n=>existsSync("/etc/secrets/"+n)),"bootstrap_secret_mount");
     // Render private services need one listening port. This intentionally
     // accepts/ends TCP health connections, never starts/initializes PostgreSQL.
     const server=createServer(socket=>socket.destroy());
@@ -147,8 +163,8 @@ function command(action,cfg) {
 }
 if(import.meta.main) {
   try {
-    requireOk(process.argv.length===3);
+    requireOk(process.argv.length===3,"command_shape");
     const cfg=config(process.env,readFileSync(revisionFile,"utf8"));
     command(process.argv[2],cfg);
-  } catch { console.error("private_control_db_unconfirmed"); process.exitCode=78; }
+  } catch (error) { console.error("private_control_db_unconfirmed category="+safeFailureCategory(error)); process.exitCode=78; }
 }

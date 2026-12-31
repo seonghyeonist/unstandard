@@ -5,7 +5,7 @@ import {X509Certificate} from "node:crypto";
 import {mkdtempSync,readFileSync,rmSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
-import {config,classifyDisk,validateTls} from "../ops/recovery/private-control-db.mjs";
+import {config,classifyDisk,validateTls,safeFailureCategory} from "../ops/recovery/private-control-db.mjs";
 
 const revision="f".repeat(40), run="0123456789abcdef";
 const serviceName="unstandard-control-db-"+run, host=serviceName+"-abcd";
@@ -26,6 +26,33 @@ test("private PG17 bootstrap rejects foreign resources, credentials, public serv
     {CONTROL_DB_CA_SHA256:"b".repeat(64)},{CONTROL_DB_DEADLINE:new Date(now-1000).toISOString()},
     {CONTROL_DB_DEADLINE:new Date(now+86400001).toISOString()}])
     assert.throws(()=>config({...bootstrap,...patch},revision,now),/unconfirmed/);
+});
+test("private PG17 startup diagnostics use only static fail-closed categories",()=>{
+  const invalid=[
+    [{RENDER:"false"},"runtime_provider"],
+    [{RENDER_SERVICE_TYPE:"web"},"runtime_type"],
+    [{RENDER_SERVICE_NAME:"fixture-sensitive-value"},"runtime_service_name"],
+    [{RENDER_SERVICE_ID:"fixture-sensitive-value"},"runtime_service_id"],
+    [{RENDER_EXTERNAL_HOSTNAME:"fixture-sensitive-value"},"runtime_public_url"],
+    [{RENDER_GIT_COMMIT:"fixture-sensitive-value"},"runtime_git_commit"],
+    [{IS_PULL_REQUEST:"true"},"runtime_pull_preview"],
+    [{CONTROL_DB_CONFIRM:"fixture-sensitive-value"},"confirmation"],
+    [{CONTROL_DB_WORKSPACE:"fixture-sensitive-value"},"workspace_environment"],
+    [{CONTROL_DB_RUN:"fixture-sensitive-value",RENDER_SERVICE_NAME:"unstandard-control-db-fixture-sensitive-value"},"run_or_revision"],
+    [{CONTROL_DB_REVISION:"fixture-sensitive-value"},"revision_mismatch"],
+    [{CONTROL_DB_DEADLINE:"fixture-sensitive-value"},"deadline"],
+    [{POSTGRES_PASSWORD:"fixture-sensitive-value"},"forbidden_credential"],
+    [{CONTROL_DB_HOST:"fixture-sensitive-value"},"bootstrap_activation_fields"],
+  ];
+  for(const [patch,category] of invalid){
+    assert.throws(()=>config({...bootstrap,...patch},revision,now),error=>{
+      assert.equal(safeFailureCategory(error),category);
+      assert.equal(error.message,"private_control_db_unconfirmed");
+      assert.ok(!String(error).includes("fixture-sensitive-value"));
+      return true;
+    });
+  }
+  assert.equal(safeFailureCategory(new Error("fixture-sensitive-value")),"other");
 });
 test("activation requires exact short internal host, independently read-back service ID and CA pin",()=>{
   const cfg=config(activated,revision,now);
