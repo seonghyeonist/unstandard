@@ -1,6 +1,8 @@
 // Synthetic contract only. No network authority. SQL still refuses Neon arm.
 // The trusted reservation fixes both identities, the creator and the role BEFORE
-// provisioning. Observer supplies metadata and effective permission attestations
+// provisioning. A Viewer may be the creator or an explicitly granted project Admin.
+// A Collaborator may only be a distinct, explicitly granted project Admin.
+// Observer supplies metadata and effective permission attestations
 // for the named member, without opening baseline DBs or retrieving their URLs.
 import {expireNeon} from "./expire-neon.mjs";
 import {createHash} from "node:crypto";
@@ -19,7 +21,7 @@ export function launchAdapter(job,broker,baseline,clock) {
       !uuid(rid) || !uuid(lineage) || !Number.isSafeInteger(start) ||
       !(typeof fence==="string" || Number.isSafeInteger(fence)) || !/^[1-9][0-9]*$/.test(fence) ||
       !member(actor) || !member(observer) || !member(creator) || [actor,creator].includes(observer) ||
-      !(role==="viewer" ? creator===actor : role==="collaborator" && creator!==actor))
+      !(role==="viewer" || (role==="collaborator" && creator!==actor)))
     throw Error("invalid_launch_reservation");
   if (!Array.isArray(baseline) || baseline.length!==4 || new Set(baseline).size!==4 ||
       !Array.from(baseline).every(project)) throw Error("invalid_launch_baseline");
@@ -56,7 +58,7 @@ export function launchAdapter(job,broker,baseline,clock) {
       if (candidates.length!==1) throw Error("ambiguous_launch_target");
       const [p]=candidates, time=Date.parse(p.created_at);
       if (p.name!==expected || p.creator!==creator || p.access!=="ADMIN" || p.pg_version!==17 ||
-          p.grant!==(role==="viewer"?"creator":"explicit") || auth.adminProjects[0]!==p.id ||
+          p.grant!==(creator===actor?"creator":"explicit") || auth.adminProjects[0]!==p.id ||
           p.lineage!==lineage || p.reservation!==proof || typeof p.created_at!=="string" ||
           !(time>=start && time<start+300000) || new Date(time).toISOString()!==p.created_at ||
           (pinned!==null && (p.id!==pinned || time!==stamp)) ||
