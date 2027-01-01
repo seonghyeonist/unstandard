@@ -119,10 +119,21 @@ for (const role of ["viewer","collaborator"]) {
 test("Launch rejects partial binding, missing reservation or mutable creation timestamp",async()=>{
   for (const patch of [{target:"new"},{created_at:new Date(item.createdAt)},{armed_proof:null},
     {target:"one",created_at:new Date(item.createdAt)},{state:"RESERVED"},{observer:"member-fixture"},
-    {creator:"other"},{role:"collaborator"}]) {
+    {role:"collaborator"}]) {
     const f=launchFixture();
     Object.assign(f.scope,patch);
     assert.throws(f.adapter,/invalid_launch/);
+  }
+  // A distinct creator is legal for a Viewer only with matching explicit grant.
+  for (const configure of [
+    f=>{f.scope.creator="other";},
+    f=>{f.scope.creator="other";f.p.creator="other";},
+    f=>{f.scope.creator="other";f.p.grant="explicit";},
+  ]) {
+    const candidate=launchFixture();
+    configure(candidate);
+    await assert.rejects(candidate.adapter().retire(guard),/unsafe_launch_target/);
+    assert.deepEqual(candidate.removed,[]);
   }
   const f=launchFixture();
   let reads=0;
