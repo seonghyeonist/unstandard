@@ -68,3 +68,29 @@ test("Collaborator baseline must remain NONE",async()=>{
   const f=fixture({role:"collaborator"}); f.protectedRows[0].access="VIEWER";
   await assert.rejects(async()=>run(f)); assert.deepEqual(f.calls,[]);
 });
+
+test("trusted early retirement cannot race the original creation window",async()=>{
+  const f=fixture(); const start=f.job.reserved_at.getTime();
+  f.job.retirement_requested_at=new Date(start+1000);
+  f.clock.now=()=>start+300000;
+  await assert.rejects(async()=>run(f)); assert.deepEqual(f.calls,[]);
+  f.clock.now=()=>start+300001;
+  assert.match(await run(f),/^[a-f0-9]{64}$/);
+  assert.deepEqual(f.calls,[f.target.id]);
+});
+test("no early retirement request retains ordinary 20-hour deadline",async()=>{
+  const f=fixture(); f.clock.now=()=>f.job.reserved_at.getTime()+71999999;
+  await assert.rejects(async()=>run(f)); assert.deepEqual(f.calls,[]);
+});
+test("future, pre-reservation and malformed retirement requests fail closed",async()=>{
+  for(const make of [
+    f=>new Date(f.clock.now()+1),
+    f=>new Date(f.job.reserved_at.getTime()-1),
+    f=>new Date(NaN),
+    f=>"2027-01-01T00:00:01.000Z"
+  ]) {
+    const f=fixture(); f.job.retirement_requested_at=make(f);
+    await assert.rejects(async()=>run(f),/invalid_launch_retirement_request/);
+    assert.deepEqual(f.calls,[]);
+  }
+});

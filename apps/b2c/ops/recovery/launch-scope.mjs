@@ -17,6 +17,17 @@ export function launchAdapter(job,broker,baseline,clock) {
   const {run:rid,owner_id:org,parent_ref:actor,observer,creator,role,lineage,scope,
     fence,target,armed_proof:proof}=job;
   const start=job.reserved_at?.getTime(), created=job.created_at?.getTime();
+  const requested=job.retirement_requested_at;
+  const ordinaryDue=start+72000000, createBy=start+300000;
+  const requestTime=requested==null?null:requested instanceof Date?requested.getTime():NaN;
+  const now=clock?.now??Date.now;
+  const observedAt=now();
+  // The scheduler's trusted, persisted retirement request can advance the
+  // 20-hour sweep, never the 5-minute create window or its fence.
+  if (!Number.isSafeInteger(observedAt) ||
+      (requestTime!==null&&(!Number.isSafeInteger(requestTime)||requestTime<start||
+        requestTime>observedAt))) throw Error("invalid_launch_retirement_request");
+  const due=requestTime===null?ordinaryDue:Math.min(ordinaryDue,Math.max(requestTime,createBy+1));
   if (job.kind!=="neon" || job.state!=="RETIRING" || !digest(proof) || !digest(scope) ||
       !uuid(rid) || !uuid(lineage) || !Number.isSafeInteger(start) ||
       !(typeof fence==="string" || Number.isSafeInteger(fence)) || !/^[1-9][0-9]*$/.test(fence) ||
@@ -69,7 +80,7 @@ export function launchAdapter(job,broker,baseline,clock) {
       first??={id:p.id,time};
       return {active:view.active.includes(p)?[p]:[],recoverable:view.recoverable.includes(p)?[p]:[],complete:true};
     }
-    const result=await expireNeon({org,run,start,createBy:start+300000,due:start+72000000},{
+    const result=await expireNeon({org,run,start,createBy,due},{
       org,run,inventory,singleAttempt:true,
       async bindOnce(_,id) {
         if (pinned===null) {
