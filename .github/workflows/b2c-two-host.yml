@@ -1,0 +1,82 @@
+name: B2C isolated host pair
+on:
+  push:
+    branches: [pivot/p7-p9-recovery]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  pair:
+    if: github.repository == 'seonghyeonist/unstandard' && !github.event.repository.private && !github.event.deleted && contains(github.event.head_commit.message, '[b2c-host-pair]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    strategy:
+      matrix:
+        role: [source, target]
+    defaults:
+      run:
+        working-directory: apps/b2c
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.x
+      - name: Install public tooling and verify tunnel client
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq age
+          release="$RUNNER_TEMP/release.json"
+          curl -fsSL --proto '=https' --max-time 25 https://api.github.com/repos/cloudflare/cloudflared/releases/latest -o "$release"
+          asset=cloudflared-linux-amd64
+          url=$(jq -er --arg a "$asset" '.assets[] | select(.name == $a) | .browser_download_url' "$release")
+          digest=$(jq -er --arg a "$asset" '.assets[] | select(.name == $a) | .digest' "$release")
+          [[ "$url" == https://github.com/cloudflare/cloudflared/releases/download/*/"$asset" && "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          curl -fsSL --proto '=https' --max-time 60 "$url" -o "$RUNNER_TEMP/cloudflared"
+          echo "${digest#sha256:}  $RUNNER_TEMP/cloudflared" | sha256sum -c -
+          chmod 700 "$RUNNER_TEMP/cloudflared"
+      - if: matrix.role == 'target'
+        run: bash tests/two-host.sh key
+      - if: matrix.role == 'target'
+        uses: actions/upload-artifact@v4
+        with:
+          name: receiver-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/host-pair/receiver.pub
+          retention-days: 1
+          if-no-files-found: error
+      - if: matrix.role == 'source'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tests/two-host.sh await-key
+      - if: matrix.role == 'source'
+        uses: actions/download-artifact@v4
+        with:
+          name: receiver-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/host-pair
+      - if: matrix.role == 'source'
+        run: bash tests/two-host.sh offer
+      - if: matrix.role == 'source'
+        uses: actions/upload-artifact@v4
+        with:
+          name: offer-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/host-pair/offer
+          retention-days: 1
+          if-no-files-found: error
+      - if: matrix.role == 'target'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tests/two-host.sh await-offer
+      - if: matrix.role == 'target'
+        uses: actions/download-artifact@v4
+        with:
+          name: offer-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/host-pair
+      - if: matrix.role == 'source'
+        run: bash tests/two-host.sh supervise
+      - if: matrix.role == 'target'
+        run: bash tests/two-host.sh receive
+      - if: always()
+        run: bash tests/two-host.sh clean

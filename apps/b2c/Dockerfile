@@ -14,6 +14,7 @@ COPY --from=build /app/node_modules/ node_modules/
 COPY --from=build /app/dist/ dist/
 COPY src/ src/
 COPY server/ server/
+COPY scripts/payment-jobs.mts scripts/sandbox-helpers.mts scripts/
 COPY db/ db/
 USER node
 EXPOSE 8080

@@ -129,6 +129,8 @@ test("requires matching order, payment, and finalized principal plus tax refund"
     { refunds: [refund("partial", 500, 31)] },
     { refunds: [refund("wrong-tax", 899, 56)] },
     { refunds: [{ ...refund("pending", 899, 57), status: "pending" }] },
+    { payments: [] },
+    { payments: [payment("failed", "order")] },
     { payments: [payments[0], { ...payments[0], id: "duplicate" }] },
   ]) {
     assert.equal((await sandbox({ ...resolved, ...changes })()).ready_for_rehearsal, false);

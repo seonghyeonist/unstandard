@@ -1,0 +1,16 @@
+name: B2C isolated registry transport
+on:
+  push:
+    branches: [pivot/p7-p9-recovery]
+permissions:
+  contents: read
+jobs:
+  loopback:
+    if: ${{ github.repository == 'seonghyeonist/unstandard' && !github.event.deleted && contains(github.event.head_commit.message, '[b2c-oci-loopback]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: bash apps/b2c/tests/oci-loopback.sh

@@ -131,6 +131,6 @@ export async function reconcileSandboxHistory(
   return {
     ...summary, payment_attempts: attempts, pending_org_payments: pending, unresolved_payments: unresolved,
     ready_for_rehearsal: matches && unresolvedCheckouts === 0 && unresolvedOrders === 0 &&
-      duplicateCheckouts === 0 && pending === 0 && unresolved === 0,
+      paidCheckouts.size === refundedCheckouts.size && duplicateCheckouts === 0 && pending === 0 && unresolved === 0,
   };
 }

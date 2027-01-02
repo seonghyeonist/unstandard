@@ -1,3 +1,4 @@
+import type {AgeAdmission} from "./age-admission.mts";
 import { personalCardMaxAttempts } from "./personal-card-worker.mts";
 import { randomBytes } from "node:crypto";
 import { and, desc, eq, gt, isNull } from "drizzle-orm";
@@ -21,7 +22,8 @@ type Operation =
 
 export function createRepository(db: Database, clock = () => new Date()) {
   return {
-    async claimInvite(token: string, locale: "en" | "ko", timeZone: string) {
+    async claimInvite(token: string, locale: "en" | "ko", timeZone: string, age?: AgeAdmission, proof?: string | null) {
+      const unavailable = Error("invite_unavailable");
       return db.transaction(async (tx) => {
         const digest = digestToken(token);
         const [candidate] = await tx.select({roomId: rooms.id, orderId: orders.id})
@@ -33,12 +35,17 @@ export function createRepository(db: Database, clock = () => new Date()) {
         const [room] = await tx.select().from(rooms).where(eq(rooms.id, candidate.roomId)).for("update");
         const now = clock();
         if (!room || room.revokedAt || room.pairStoppedAt || entitlementExpiresAt(order.paidAt, room.expiresAt) <= now) return null;
+        if (age && (!proof || proof === order.purchaseDigest || !await age.consume(tx, "partner", proof, digest))) return null;
         const [used] = await tx.update(invites).set({usedAt: now}).where(and(eq(invites.digest, digest),
           isNull(invites.revokedAt), isNull(invites.usedAt), gt(invites.expiresAt, now))).returning({roomId: invites.roomId});
-        if (!used) return null;
+        if (!used) throw unavailable;
         const [partner] = await tx.insert(members).values({roomId: room.id, role: "partner", locale, timeZone})
           .onConflictDoNothing().returning({id: members.id});
-        return partner ? {cookie: await issueSession(tx, partner.id, clock), roomId: room.id} : null;
+        if (!partner) throw unavailable;
+        return {cookie: await issueSession(tx, partner.id, clock), roomId: room.id};
+      }).catch((error:unknown)=>{
+        if (error === unavailable) return null;
+        throw error;
       });
     },
     async access(digest: string, operation: Operation) {

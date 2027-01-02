@@ -1,0 +1,47 @@
+# Inert review template. Cron costs money. Do not render or sync under the USD 0 mandate.
+services:
+  - type: web
+    name: unstandard-control-REPLACE_SUFFIX
+    runtime: image
+    image:
+      url: REPLACE_PINNED_PRIVATE_IMAGE_AT_DIGEST
+      creds: {name: REPLACE_TEMP_READ_ONLY_REGISTRY}
+    region: ohio
+    plan: free
+    autoDeployTrigger: "off"
+    dockerCommand: node ops/recovery/ingress.mjs
+    envVars:
+      - {key: CONTROL_REVISION, value: REPLACE_FULL_SHA}
+      - {key: CONTROL_ORIGIN, sync: false}
+      - {key: CONTROL_HOST, sync: false}
+      - {key: CONTROL_URL, sync: false}
+      - {key: CONTROL_SIGNING_KEY, sync: false}
+      - {key: CONTROL_VERIFY_KEY, sync: false}
+      - {key: RECOVERY_LINEAGE, sync: false}
+      - {key: RECOVERY_ADMISSION_TOKEN, sync: false}
+      - {key: RECOVERY_MAINTENANCE_TOKEN, sync: false}
+      - {key: RECOVERY_OPERATOR_TOKEN, sync: false}
+      - {key: RECOVERY_VERIFIER_TOKEN, sync: false}
+  - type: cron
+    name: unstandard-retire-REPLACE_SUFFIX
+    runtime: image
+    image:
+      url: REPLACE_PINNED_PRIVATE_IMAGE_AT_DIGEST
+      creds: {name: REPLACE_TEMP_READ_ONLY_REGISTRY}
+    region: ohio
+    plan: 0.5c-512mb
+    schedule: "* * * * *"
+    autoDeployTrigger: "off"
+    dockerCommand: node ops/recovery/control.mjs tick
+    envVars:
+      - {key: CONTROL_REVISION, value: REPLACE_FULL_SHA}
+      - {key: CONTROL_HOST, sync: false}
+      - {key: CONTROL_URL, sync: false}
+      - {key: SYNTHETIC_WORKSPACE, value: tea-dcm80n61egvs73dgg64g}
+      - {key: SYNTHETIC_RENDER_KEY, sync: false}
+
+# Optional future paid private-CA pilot ONLY: configure CONTROL_TLS_MODE=render-private-ca-v1,
+# CONTROL_TLS_CA_FILE=/etc/secrets/control-ca.pem and CONTROL_TLS_CA_SHA256 (independently
+# pinned root CA fingerprint) on gateway and Cron individually, after verifying provider DNS.
+# Mount only the public root CA as control-ca.pem. Never set these in managed external mode.
+# No private database service is created by this template. See render-control.md.

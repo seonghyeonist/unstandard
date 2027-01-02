@@ -1,0 +1,126 @@
+name: B2C private GHCR synthetic fixture
+on:
+  push:
+    branches: [pivot/p7-p9-recovery]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: b2c-private-ghcr-synthetic
+  cancel-in-progress: false
+
+jobs:
+  reserve:
+    if: ${{ github.repository == 'seonghyeonist/unstandard' && !github.event.repository.private && !github.event.deleted && contains(github.event.head_commit.message, '[b2c-ghcr-fixture]') && !contains(github.event.head_commit.message, '[b2c-ghcr-read-diagnostic]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      nonce: ${{ steps.reserve.outputs.nonce }}
+      reserved: ${{ steps.reserve.outputs.reserved }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - id: reserve
+        working-directory: apps/b2c
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tests/ghcr-private-registry.sh reserve
+
+  publish:
+    needs: reserve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      armed: ${{ steps.publish.outputs.armed }}
+      digest: ${{ steps.publish.outputs.digest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - id: publish
+        working-directory: apps/b2c
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FIXTURE_NONCE: ${{ needs.reserve.outputs.nonce }}
+          FIXTURE_RESERVED: ${{ needs.reserve.outputs.reserved }}
+        run: bash tests/ghcr-private-registry.sh publish
+
+  verify:
+    needs: [reserve, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - working-directory: apps/b2c
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FIXTURE_NONCE: ${{ needs.reserve.outputs.nonce }}
+          FIXTURE_RESERVED: ${{ needs.reserve.outputs.reserved }}
+          FIXTURE_DIGEST: ${{ needs.publish.outputs.digest }}
+        run: bash tests/ghcr-private-registry.sh verify
+
+  cleanup:
+    needs: [reserve, publish, verify]
+    if: ${{ always() && needs.reserve.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - working-directory: apps/b2c
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FIXTURE_NONCE: ${{ needs.reserve.outputs.nonce }}
+          FIXTURE_RESERVED: ${{ needs.reserve.outputs.reserved }}
+          FIXTURE_DIGEST: ${{ needs.publish.outputs.digest }}
+        run: bash tests/ghcr-private-registry.sh cleanup
+
+  retire:
+    if: ${{ github.repository == 'seonghyeonist/unstandard' && !github.event.repository.private && !github.event.deleted && contains(github.event.head_commit.message, '[b2c-ghcr-retire]') && !contains(github.event.head_commit.message, '[b2c-ghcr-read-diagnostic]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - working-directory: apps/b2c
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tests/ghcr-private-registry.sh retire
+
+  read_diagnostic:
+    if: ${{ github.repository == 'seonghyeonist/unstandard' && !github.event.repository.private && !github.event.deleted && contains(github.event.head_commit.message, '[b2c-ghcr-read-diagnostic]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - working-directory: apps/b2c
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tests/ghcr-private-registry.sh diagnostic

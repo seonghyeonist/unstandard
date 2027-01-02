@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { createServer } from "node:http";
 import { chromium, expect } from "@playwright/test";
-import { randomUUID } from "node:crypto";
+import { diditSandbox } from "../server/didit.mts";
+import { ageAdmission, type AgeAdmission } from "../server/age-admission.mts";
+import { createHmac, randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import { eq, inArray, sql } from "drizzle-orm";
 import { connectDatabase, databaseTarget, type Database } from "../db/client.mts";
@@ -36,6 +38,7 @@ import { generatePersonalCard } from "../server/personal-card.mts";
 import { runPaymentJobs } from "../server/payment-worker.mts";
 import { createPayments, type MailSink } from "../server/payments.mts";
 import { createRepository } from "../server/repository.mts";
+import type { WriteAdmission } from "../server/write-admission.mts";
 
 if (!databaseTarget().local || process.env.B2C_DB_FIXTURES !== "disposable-loopback") {
   throw new Error("Payment integration tests require the disposable loopback runner");
@@ -83,13 +86,14 @@ after(async () => {
   await pool.end();
 });
 
-async function app(f: ReturnType<typeof fixture>, payment = f.payment, fixedIp = false, ai?: {wake: () => void}) {
+async function app(f: ReturnType<typeof fixture>, payment = f.payment, fixedIp = false, ai?: {wake: () => void},
+  writeAdmission?: WriteAdmission, age?: AgeAdmission) {
   const origin = "http://localhost";
   const server = createAppServer(createRepository(db, f.clock), origin, {
-    ai,
+    ai, age, live: age ? false : undefined,
     payment: createPaymentHandler(payment, origin,
       (req) => fixedIp ? "127.0.0.1" : req.headers["x-test-ip"]?.toString(),
-      (orderId) => createFunnelRecorder(db, "synthetic")("checkout_open", orderId)),
+      (orderId) => createFunnelRecorder(db, "synthetic")("checkout_open", orderId), writeAdmission),
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -100,11 +104,11 @@ async function app(f: ReturnType<typeof fixture>, payment = f.payment, fixedIp =
   let ip = 1;
   const subnet = fixtureNetwork++;
   async function call(route: string, value?: unknown, options: { cookie?: string; origin?: string; signature?: string;
-    key?: string; raw?: string; ip?: string } = {}) {
+    key?: string; raw?: string; ip?: string; didit?: Record<string,string> } = {}) {
     const reply = await fetch(`http://127.0.0.1:${port}${path}${route}`, {
       method: value === undefined && options.raw === undefined ? "GET" : "POST",
       headers: {
-        "Content-Type": "application/json", Origin: options.origin ?? origin,
+        "Content-Type": "application/json", Origin: options.origin ?? origin, ...options.didit,
         "X-Test-IP": options.ip ?? `127.0.${subnet}.${ip++}`,
         ...(options.cookie ? { Cookie: options.cookie } : {}),
         ...(options.key ? { "Idempotency-Key": options.key } : {}),
@@ -147,6 +151,41 @@ function adjustment(f: ReturnType<typeof fixture>, transactionId: string, overri
   return { id: randomUUID(), type: "adjustment.updated", occurredAt: f.clock(),
     adjustment: { transactionId, action: "refund", status: "approved", type: "full", currency: "USD", ...override } };
 }
+
+test("recovery pause leaves signed payment events retryable and blocks the standalone worker", async () => {
+  const f = fixture();
+  let denied: Awaited<ReturnType<WriteAdmission>> = null;
+  const admission: WriteAdmission = async () => denied;
+  const api = await app(f, f.payment, false, undefined, admission);
+  const purchase = await api.order();
+  const paid = await api.completed(purchase.orderId, purchase.transactionId);
+  const history = () => db.select().from(paymentEvents).where(eq(paymentEvents.orderId, purchase.orderId));
+  const paidState = () => db.select({state: orders.state}).from(orders).where(eq(orders.id, purchase.orderId));
+  denied = "recovery_write_paused";
+  const blocked = await api.postEvent(paid);
+  assert.equal(blocked.status, 503);
+  assert.deepEqual(blocked.body, {error: denied});
+  assert.equal((await api.postEvent(paid, "invalid")).status, 401);
+  const pendingJobs = await db.select().from(jobs).where(eq(jobs.orderId, purchase.orderId));
+  await assert.rejects(runPaymentJobs(db, f.payment, async () => assert.fail("mail sent while paused"),
+    1, admission), /recovery_write_paused/);
+  assert.deepEqual(await db.select().from(jobs).where(eq(jobs.orderId, purchase.orderId)), pendingJobs);
+  assert.deepEqual(await history(), []);
+  assert.deepEqual(await paidState(), [{state: "pending"}]);
+  denied = "recovery_authority_unavailable";
+  const unavailable = await api.postEvent(paid);
+  assert.equal(unavailable.status, 503);
+  assert.deepEqual(unavailable.body, {error: denied});
+  denied = null;
+  assert.equal((await api.postEvent(paid)).status, 200);
+  assert.equal((await api.postEvent(paid)).status, 200);
+  assert.equal((await history()).length, 1);
+  assert.deepEqual(await paidState(), [{state: "paid"}]);
+  const claim = await api.call("/orders/claim", {orderId: purchase.orderId}, {cookie: purchase.proof});
+  assert.equal(claim.status, 200);
+  assert.ok(claim.cookie);
+  assert.equal((await api.call(card, undefined, {cookie: claim.cookie})).status, 202);
+});
 
 test("order ownership, idempotency, concurrent checkout and claim, exact 14-day room", async () => {
   const f = fixture();
@@ -249,6 +288,39 @@ test("commit failure rolls back ledger and access, then the same event can be re
   assert.equal((await db.select().from(rooms).where(eq(rooms.orderId, order.orderId))).length, 1);
 });
 
+test("settlement binds the address before a customer changes email", async () => {
+  const f = fixture();
+  const api = await app(f);
+  const order = await api.order();
+  const event = await api.completed(order.orderId, order.transactionId);
+  const settlementEmail = await f.provider.getCustomerEmail(event.payment.customerId);
+  Object.assign(event.payment, {settlementEmail});
+  assert.equal((await api.postEvent(event)).status, 200);
+  f.provider.emails.set(event.payment.customerId, randomUUID() + "@example.test");
+  await assert.rejects(f.payment.indexEmail(order.orderId), /Settlement email changed/);
+  await f.payment.requestRecovery(settlementEmail);
+  const [queued] = await db.select().from(recoveryTokens).where(eq(recoveryTokens.orderId, order.orderId));
+  assert.ok(queued);
+  await assert.rejects(f.payment.sendRecovery(order.orderId, queued.id, async () => assert.fail()), /Settlement email changed/);
+});
+
+test("expired access and wrong email return generic acceptance without recovery tokens", async () => {
+  const f = fixture();
+  const api = await app(f);
+  const order = await api.order();
+  const event = await api.completed(order.orderId, order.transactionId);
+  assert.equal((await api.postEvent(event)).status, 200);
+  await f.payment.indexEmail(order.orderId);
+  const email = await f.provider.getCustomerEmail(event.payment.customerId);
+  const wrong = await api.call("/recovery/request", { email: randomUUID() + "@example.test" });
+  f.advance(14 * 24 * 60 + 1);
+  const expired = await api.call("/recovery/request", { email });
+  assert.equal(expired.status, 202);
+  assert.equal(wrong.status, 202);
+  assert.deepEqual(expired.body, wrong.body);
+  assert.equal((await db.select().from(recoveryTokens).where(eq(recoveryTokens.orderId, order.orderId))).length, 0);
+});
+
 test("recovery is generic, digest-only, expiring, revocable and consumed once under concurrency", async () => {
   const f = fixture();
   const api = await app(f);
@@ -269,12 +341,19 @@ test("recovery is generic, digest-only, expiring, revocable and consumed once un
     await f.payment.sendRecovery(order.orderId, queued.id, sink);
     const url = outbox.get(queued.id);
     assert.ok(url);
+    assert.equal(new URL(url).searchParams.get("lang"), "ko");
     const token = new URLSearchParams(new URL(url).hash.slice(1)).get("token");
     assert.ok(token);
     assert.notEqual(queued.digest, token);
     return token;
   }
   const expired = await requestLink();
+  await runPaymentJobs(db, f.payment, async () => assert.fail("delivery paused"), 25, undefined, false);
+  const held = (await db.select().from(jobs).where(eq(jobs.orderId, order.orderId))).find(j => j.kind === "recovery_mail");
+  assert.equal(held?.attempts, 0);
+  const repeated = await Promise.all([1, 2].map(() => api.call("/recovery/request", { email })));
+  assert.ok(repeated.every(response => response.status === 202));
+  assert.equal((await db.select().from(recoveryTokens).where(eq(recoveryTokens.orderId, order.orderId))).length, 1);
   f.advance(15);
   assert.equal((await api.call("/recovery/claim", { token: expired })).status, 404);
   const token = await requestLink();
@@ -1217,4 +1296,122 @@ test("AI reservations use the paid buyer and a shared monthly ceiling, then rech
   assert.equal((await db.select().from(aiReports).where(eq(aiReports.id, reportId)))[0].output, null);
   assert.equal((await db.select().from(aiReservations).where(eq(aiReservations.jobId, job.id))).length, 1);
   assert.equal(await store.reserve(job.id, 1), "inactive");
+});
+
+test("a missed refund webhook is caught by the next paid-order sweep without growing the queue", async () => {
+  const {f, api, cookie, orderId, transactionId} = await cardPurchase(new Date("2027-04-01T00:00:00Z"));
+  const run = () => runPaymentJobs(db, f.payment, async () => {}, 200, undefined, false);
+  const sweep = async () => (await db.select().from(jobs).where(eq(jobs.orderId, orderId)))
+    .filter(j => j.kind === "reconcile_payment" && j.revision === 1);
+  f.advance(60);
+  await run();
+  const [first] = await sweep();
+  assert.ok(first?.finishedAt);
+  f.provider.adjustments.set(transactionId, [adjustment(f, transactionId).adjustment]);
+  f.advance(59);
+  await run();
+  assert.equal((await sweep())[0].id, first.id);
+  f.advance(1);
+  await Promise.all([run(), run()]);
+  const current = await sweep();
+  assert.equal(current.length, 1);
+  assert.notEqual(current[0].id, first.id);
+  assert.equal(current[0].attempts, 1);
+  assert.ok(current[0].finishedAt);
+  assert.equal((await db.select().from(orders).where(eq(orders.id, orderId)))[0].state, "refunded");
+  assert.equal((await api.call(card, undefined, {cookie})).status, 410);
+});
+
+test("Didit sandbox: atomic budget, provider retry, signed admission and independent invite proof",async()=>{
+  await pool.query(await readFile(new URL("../ops/didit-sandbox.sql",import.meta.url),"utf8"));
+  const f=fixture();
+  const pin={app:randomUUID(),workflow:randomUUID(),versionId:randomUUID(),version:1};
+  const hook="synthetic-only-raw-signature-secret";
+  const sessionsByOp=new Map<string,string>();
+  let lose=true,lookups=0;
+  let thirdLookupStarted!:()=>void,finishThirdLookup!:()=>void;
+  const thirdLookup=new Promise<void>(resolve=>{thirdLookupStarted=resolve;});
+  const thirdRelease=new Promise<void>(resolve=>{finishThirdLookup=resolve;});
+  const provider=diditSandbox(pin,hook,"offline-test-key",async (input,init)=>{
+    const url=String(input);
+    if(init?.method==="POST"){
+      const op=String(new Headers(init.headers).get("idempotency-key"));
+      assert.equal(url,"https://verification.didit.me/v3/session/");
+      assert.deepEqual(JSON.parse(String(init.body)),{workflow_id:pin.workflow,vendor_data:op});
+      const session=sessionsByOp.get(op)??randomUUID();
+      sessionsByOp.set(op,session);
+      if(lose){lose=false;throw Error("lost");}
+      return Response.json({session_id:session,workflow_id:pin.workflow,workflow_version:1,vendor_data:op,
+        status:"Not Started",reused:false,url:"https://verify.didit.me/session/"+session},{status:201});
+    }
+    lookups++;
+    const pair=[...sessionsByOp].find(([,id])=>url==="https://verification.didit.me/v3/session/"+id+"/decision/?include=events");
+    assert.ok(pair);
+    if(lookups===3){thirdLookupStarted();await thirdRelease;}
+    const node=(node_id:string)=>[{node_id,status:"Approved",warnings:[]}];
+    return Response.json({session_id:pair[1],vendor_data:pair[0],environment:"sandbox",workflow_id:pin.workflow,
+      workflow_version:1,workflow_version_id:pin.versionId,status:"Approved",activity_reviews:[],blocklisted:false,
+      id_verifications:node("ocr"),liveness_checks:node("liveness"),face_matches:node("face_match")});
+  });
+  const gate=ageAdmission(db,provider);
+  const api=await app(f,f.payment,false,undefined,undefined,gate);
+  const cookie=await api.browser(),proof=digestToken(cookie.split("=")[1]),key=randomUUID();
+  const buy=()=>api.call("/orders",{sku,locale:"ko"},{cookie,key});
+  assert.equal((await buy()).status,403);
+  await assert.rejects(gate.start("buyer",proof,key),/age_start_unavailable/);
+  assert.equal(sessionsByOp.size,0);
+  await pool.query("insert into b2c.didit_budget(remaining_cents,deadline) values(60,now()+interval '1 hour')");
+  await assert.rejects(gate.start("buyer",proof,key),/age_start_unavailable/);
+  const links=await Promise.all([gate.start("buyer",proof,key),gate.start("buyer",proof,key)]);
+  assert.equal(links[0],links[1]);
+  assert.equal(sessionsByOp.size,1);
+  const createdAt=Math.floor(Date.now()/1000)-2;
+  const notify=async(index:number,status="Approved",created_at=createdAt)=>{
+    const [vendor_data,session_id]=[...sessionsByOp][index];
+    const timestamp=Math.floor(Date.now()/1000);
+    const raw=JSON.stringify({event_id:randomUUID(),application_id:pin.app,environment:"sandbox",timestamp,created_at,
+      status,workflow_id:pin.workflow,workflow_version:1,webhook_type:"status.updated",vendor_data,session_id});
+    const didit={"x-timestamp":String(timestamp),"x-signature":createHmac("sha256",hook).update(raw).digest("hex")};
+    const post=()=>api.call("/webhooks/didit",undefined,{raw,didit});
+    assert.deepEqual((await Promise.all([post(),post()])).map(r=>r.status),[200,200]);
+  };
+  await notify(0);
+  await notify(0,"In Progress",createdAt-1);
+  await notify(0,"Declined",createdAt-1);
+  assert.equal(lookups,1);
+  assert.equal((await api.call("/orders",{sku,locale:"ko"},{cookie,key:randomUUID()})).status,403);
+  const {orderId,transactionId}=await api.order(cookie,key);
+  assert.equal((await api.postEvent(await api.completed(orderId,transactionId))).status,200);
+  const buyer=(await api.call("/orders/claim",{orderId},{cookie})).cookie;
+  assert.ok(buyer);
+  assert.equal((await api.call(card+"/input",cardInput,{cookie:buyer})).status,202);
+  await runPersonalCardJobs(db,f.clock,1,undefined,orderId);
+  const invite=await api.call("/me/invite",{},{cookie:buyer});
+  assert.equal(invite.status,201);
+  const token=new URLSearchParams(invite.body.url.split("#")[1]).get("token");
+  assert.ok(token);
+  const partner=await api.browser(),guest=digestToken(partner.split("=")[1]);
+  const claim=(identity:string)=>api.call("/invites/claim",{token,consent:true,locale:"ko",timeZone:"Asia/Seoul"},{cookie:identity});
+  assert.equal((await claim(partner)).status,404);
+  await assert.rejects(gate.start("partner",proof,digestToken(token)),/age_start_unavailable/);
+  await gate.start("partner",guest,digestToken(token));
+  await assert.rejects(gate.start("buyer",proof,randomUUID()),/age_start_unavailable/);
+  await notify(1);
+  assert.equal((await claim(cookie)).status,404);
+  const joined=await Promise.all([claim(partner),claim(partner)]);
+  assert.deepEqual(joined.map(r=>r.status).sort(),[200,404]);
+  assert.equal(lookups,2);
+  assert.equal((await pool.query("select remaining_cents from b2c.didit_budget")).rows[0].remaining_cents,0);
+  await pool.query("update b2c.didit_budget set remaining_cents=30");
+  const thirdCookie=await api.browser(),thirdProof=digestToken(thirdCookie.split("=")[1]),thirdKey=randomUUID();
+  await gate.start("buyer",thirdProof,thirdKey);
+  const pending=notify(2);
+  await thirdLookup;
+  try{await notify(2,"In Progress",createdAt);}finally{finishThirdLookup();}
+  await pending;
+  assert.equal((await api.call("/orders",{sku,locale:"ko"},{cookie:thirdCookie,key:thirdKey})).status,403);
+  assert.equal(lookups,3);
+  assert.equal((await pool.query("select remaining_cents from b2c.didit_budget")).rows[0].remaining_cents,0);
+  assert.equal((await pool.query("select count(*)::int as n from b2c.didit_attempt where state='used'")).rows[0].n,2);
+  await pool.query("drop table b2c.didit_event,b2c.didit_attempt,b2c.didit_budget");
 });

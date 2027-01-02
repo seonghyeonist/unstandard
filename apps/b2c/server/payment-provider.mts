@@ -5,18 +5,19 @@ export const cents = 899;
 export const currency = "USD";
 export type Clock = () => Date;
 export type Locale = "en" | "ko";
-export type PaymentMode = "synthetic" | "sandbox";
+export type PaymentMode = "synthetic" | "sandbox" | "live";
 export type OrderReference = { id: string; createdAt: Date };
 export type Payment = {
   id: string; orderId: string | null; status: string; currency: string;
   priceId: string | null; quantity: number; unitSubtotal: string | null;
-  customerId: string | null; paidAt: Date | null; checkoutUrl?: string;
+  customerId: string | null; settlementEmail?: string | null; paidAt: Date | null; checkoutUrl?: string;
 };
 export type Adjustment = { orderId?: string; transactionId: string; action: string; status: string; type: string; currency: string };
 export type PaymentEvent = { id: string; type: string; occurredAt: Date } &
   ({ payment: Payment; adjustments?: Adjustment[] } | { adjustment: Adjustment });
 export type PaymentProvider = {
   mode: PaymentMode;
+  readonly checkoutEnabled?: boolean;
   priceId: string;
   validateCatalog(): Promise<void>;
   createTransaction(order: OrderReference): Promise<Payment>;

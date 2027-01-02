@@ -1,0 +1,9 @@
+# Synthetic ledger only. The provider private network is also required.
+# No remote administrator, plaintext, GSS-only transport or other databases.
+local   all                  postgres          peer
+local   all                  all               reject
+hostnossl all                all               all              reject
+hostssl unstandard_control synthetic_planner,synthetic_approver,synthetic_runner,synthetic_observer,synthetic_mail,synthetic_gateway 10.0.0.0/8 scram-sha-256
+hostssl unstandard_control synthetic_planner,synthetic_approver,synthetic_runner,synthetic_observer,synthetic_mail,synthetic_gateway 172.16.0.0/12 scram-sha-256
+hostssl unstandard_control synthetic_planner,synthetic_approver,synthetic_runner,synthetic_observer,synthetic_mail,synthetic_gateway 192.168.0.0/16 scram-sha-256
+host    all                  all               all              reject

@@ -1,0 +1,34 @@
+{
+  "observedOnKst": "2026-12-02",
+  "baseCommit": "36ab0449aae5ab15984d3eda302a4b533cdc0888",
+  "baseProductCi": "https://github.com/seonghyeonist/unstandard/actions/runs/46801311790/job/143188143542",
+  "historicalPolarSandbox": "https://github.com/seonghyeonist/unstandard/actions/runs/46344806399/job/141605000198",
+  "render": {
+    "service": "unstandard-b2c-p2",
+    "plan": "free",
+    "deployedCommit": "0a935d1d2b290bb6bef699172b5c4114b8b3063a",
+    "getHealthz": 204,
+    "autoDeploy": false,
+    "previews": false,
+    "productCandidateCutover": "BLOCKED"
+  },
+  "remoteRehearsal": {
+    "status": "BLOCKED",
+    "lightsailAccess": "console unavailable",
+    "cloudflareAccess": "login required",
+    "neonTarget": "no new disposable project in this run",
+    "providerMetadataAttested": false,
+    "costCeilingConfirmed": false,
+    "independentCleanupConfirmed": false,
+    "physicalDeletionAndReplay": "NOT RUN",
+    "rtoSeconds": null,
+    "rpoSeconds": null,
+    "remoteResourcesCreated": [],
+    "incrementalInfrastructureSpendUsd": 0,
+    "providerInvoiceReconciled": false
+  },
+  "aiEnabled": false,
+  "livePayments": 0,
+  "liveRefunds": 0,
+  "customerDataMutations": 0
+}
