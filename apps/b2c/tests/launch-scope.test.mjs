@@ -86,8 +86,8 @@ test("future, pre-reservation and malformed retirement requests fail closed",asy
   for(const make of [
     f=>new Date(f.clock.now()+1),
     f=>new Date(f.job.reserved_at.getTime()-1),
-    f=>new Date(NaN),
-    f=>"2027-01-01T00:00:01.000Z"
+    ()=>new Date(NaN),
+    ()=>"2027-01-01T00:00:01.000Z"
   ]) {
     const f=fixture(); f.job.retirement_requested_at=make(f);
     await assert.rejects(async()=>run(f),/invalid_launch_retirement_request/);
